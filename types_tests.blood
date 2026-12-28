@@ -1,0 +1,19 @@
+namespace sigmaker
+
+priv fn uint(s: str, radix: u64) -> str {
+    try { "${parse_uint(s, radix)?}" } catch { Fail { why } => why.clone() }
+}
+
+test "integers are refused in Rust's words" {
+    assert uint("ffffffffffffffff", 16) == "18446744073709551615"
+    assert uint("+10", 10) == "10"
+    assert uint("", 16) == "cannot parse integer from empty string"
+    assert uint("+", 16) == "invalid digit found in string"
+    assert uint("10000000000000000", 16) == "number too large to fit in target type"
+    assert uint("1000000000000000000000z", 16) == "number too large to fit in target type"
+}
+
+test "trim takes Unicode white space" {
+    assert trim("\u{3000} a b\u{a0}\n") == "a b"
+    assert trim(" \t ") == ""
+}

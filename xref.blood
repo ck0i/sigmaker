@@ -1,0 +1,208 @@
+/// Finds the instructions that reference an address.
+namespace sigmaker
+
+/// Ordered by preference: every kind up to the requested one is considered.
+@derive(Copy, Eq, Ord)
+pub enum XrefKind {
+    Call
+    Jump
+    Cond
+    Lea
+    /// Any other RIP-relative operand (`mov`, `cmp`, `call [rip+x]`, ...).
+    Mem
+}
+
+/// An unverified hit: the bytes at `at` look like the opcode or ModRM of a reference to `to`.
+@derive(Copy)
+pub struct RawXref {
+    pub to: u64
+    pub at: u64
+    pub kind: XrefKind
+}
+
+pub struct Xref {
+    pub from: u64
+    pub kind: XrefKind
+    pub insn_len: u64
+    pub disp_at: u64
+    /// The contiguous function chunk around it, if known.
+    pub chunk: Option<Chunk>
+}
+
+/// Hits sorted by target, then branches before other kinds, then address.
+pub struct RawXrefs {
+    priv hits: Vec<RawXref> = []
+}
+
+pub fn XrefKind.name(k: XrefKind) -> str {
+    match k { .Call => "call_rel32", .Jump => "jmp_rel32", .Cond => "jcc_rel32", .Lea => "lea_rip", .Mem => "mem_rip" }
+}
+
+pub fn XrefKind.debug(k: XrefKind) -> str {
+    match k { .Call => "CallRel32", .Jump => "JmpRel32", .Cond => "JccRel32", .Lea => "LeaRip", .Mem => "MemRip" }
+}
+
+/// Bytes that one parallel task scans.
+pub const SPAN: u64 = 2 * 1024 * 1024
+
+@derive(Copy)
+struct Span {
+    section: u64
+    from: u64
+    to: u64
+}
+
+struct Finder {
+    /// Sorted.
+    targets: Vec<u64>
+    /// Bitmap over the low 16 bits of the targets. It rejects nearly every candidate without a search.
+    low: Vec<u64>
+    is_32: bool
+    /// The widest kind wanted. 32-bit code has no RIP-relative operands.
+    max: XrefKind
+}
+
+/// Scans all executable sections once for possible references to any of `targets`. Candidates stay
+/// unverified so that a hot target doesn't disassemble thousands of callers when the first few do.
+pub fn RawXrefs.find(bin: binary.Binary, targets: Vec<u64>, max: XrefKind) -> RawXrefs needs { std.tasks.Tasks } {
+    let .Some(bits) = bin.bits() else { return RawXrefs {} }
+    let f = Finder { targets: targets.clone(), low: Vec.filled(1024, 0), is_32: bits == 32, max: if bits == 32 { std.num.min(max, .Cond) } else { max } }
+    f.targets.sort()
+    for t in f.targets { f.low[(t & 0xFFFF) >> 6] |= 1u64 << (t & 63) }
+
+    let spans: Vec<Span> = []
+    for i in 0..bin.sections.len() {
+        if !bin.sections[i].executable { continue }
+        let n = bin.sections[i].file_len
+        let from: u64 = 0
+        while from < n {
+            spans.push(Span { section: i, from, to: std.num.min(from + SPAN, n) })
+            from += SPAN
+        }
+    }
+    let found = std.tasks.par_map_dynamic(spans, 1) { s =>
+        let sec = bin.sections[s.section]
+        f.scan(bin.section_bytes(sec), sec.va, s.from, s.to)
+    }
+    let hits: Vec<RawXref> = []
+    for part in move found { hits.append_move(move part) }
+    hits.sort_by { a, b => a.to.cmp(b.to).then(a.rank().cmp(b.rank())).then(a.at.cmp(b.at)) }
+    RawXrefs { hits }
+}
+
+priv fn RawXref.rank(x: RawXref) -> XrefKind { std.num.max(x.kind, .Cond) }
+
+/// The candidates for `target`, best kinds first.
+pub fn RawXrefs.to(x: RawXrefs, target: u64) -> [RawXref] {
+    let hits: [RawXref] = x.hits
+    hits[hits.partition_point { h => h.to < target }..hits.partition_point { h => h.to <= target }]
+}
+
+priv fn Finder.scan(f: Finder, data: [u8], va: u64, from: u64, to: u64) -> Vec<RawXref> {
+    let out: Vec<RawXref> = []
+    let i = from
+    let rip = f.max > .Cond
+    while i + 32 <= to && i + 33 <= data.len() {
+        let v = std.simd.u8x32.load_slice(data, i)
+        let next = std.simd.u8x32.load_slice(data, i + 1)
+        let hit = ((v & splat(0xFE)) == splat(0xE8)) | ((v == splat(0x0F)) & ((next & splat(0xF0)) == splat(0x80)))
+        if rip { hit |= (v & splat(0xC7)) == splat(0x05) }
+        let m = hit.bitmask()
+        while m != 0 {
+            f.check(data, va, i + m.trailing_zeros().to_u64(), mut out)
+            m &= m - 1
+        }
+        i += 32
+    }
+    while i < to {
+        f.check(data, va, i, mut out)
+        i += 1
+    }
+    out
+}
+
+@inline
+priv fn splat(b: u8) -> simd<u8, 32> { std.simd.u8x32.splat(b) }
+
+priv fn Finder.check(f: Finder, data: [u8], va: u64, at: u64, mut out: Vec<RawXref>) {
+    let b = data[at]
+    if b == 0xE8 || b == 0xE9 {
+        f.probe(data, va, at, at + 1, 0, if b == 0xE8 { .Call } else { .Jump }, mut out)
+    } else if b == 0x0F && at + 1 < data.len() && data[at + 1] & 0xF0 == 0x80 {
+        f.probe(data, va, at, at + 2, 0, .Cond, mut out)
+    } else if b & 0xC7 == 0x05 && at > 0 && f.max > .Cond {
+        if data[at - 1] == 0x8D {
+            f.probe(data, va, at, at + 1, 0, .Lea, mut out)
+        } else if f.max is .Mem {
+            for imm in [0u64, 1, 2, 4] { f.probe(data, va, at, at + 1, imm, .Mem, mut out) }
+        }
+    }
+}
+
+/// Records a hit if the rel32 at `disp`, in an instruction that ends `trailing` bytes after it, lands on a target.
+@inline
+priv fn Finder.probe(f: Finder, data: [u8], va: u64, at: u64, disp: u64, trailing: u64, kind: XrefKind, mut out: Vec<RawXref>) {
+    if disp + 4 > data.len() { return }
+    let rel = data.load_u32_le(disp).to_i32().to_i64().to_u64()
+    let to = va.wrapping_add(disp + 4 + trailing).wrapping_add(rel)
+    if f.is_32 { to &= 0xFFFF_FFFF }
+    if (f.low[(to & 0xFFFF) >> 6] >> (to & 63)) & 1 != 0 && has(f.targets, to) {
+        out.push(RawXref { to, at: va.wrapping_add(at), kind })
+    }
+}
+
+/// Confirms that a real instruction covering `x.at` references `x.to`.
+pub fn RawXref.verify(x: RawXref, bin: binary.Binary, funcs: Functions) -> Option<Xref> {
+    let chunk = funcs.chunk_at(x.at)
+    if chunk is .Some(c) && x.at - c.start <= 65_536 { return x.confirm(bin, c.start, chunk) }
+
+    // No nearby instruction boundary is known. x86 decoding resynchronizes within a few
+    // instructions, so a walk that starts a bit earlier or right after padding or a `ret`
+    // rejects opcode bytes that are really part of another instruction's operand.
+    let .Some(i) = bin.section_at(x.at) else { return .None }
+    let sec = bin.sections[i]
+    let before = bin.section_bytes(sec)[..x.at - sec.va]
+    let hit = x.confirm(bin, x.at - std.num.min(before.len(), 64), chunk)
+    if hit is .Some(_) { return hit }
+    for back in 0..std.num.min(before.len(), 32) {
+        let b = before[before.len() - 1 - back]
+        if b == 0xCC || b == 0xC3 { return x.confirm(bin, x.at - back, chunk) }
+    }
+    .None
+}
+
+priv fn RawXref.confirm(x: RawXref, bin: binary.Binary, start: u64, chunk: Option<Chunk>) -> Option<Xref> {
+    let .Some(i) = insn_covering(bin, start, x.at) else { return .None }
+    let memory = x.kind > .Cond
+    let refers = if memory {
+        i.ip_rel && i.disp == x.to && (i.name is .Lea) == (x.kind is .Lea)
+    } else {
+        i.target == x.to && i.flow == (match x.kind { .Call => .Call, .Jump => .Jump, _ => .Cond })
+    }
+    if !refers { return .None }
+    .Some(Xref { from: i.ip, kind: x.kind, insn_len: i.len, disp_at: if memory { i.disp_at } else { i.imm_at }, chunk })
+}
+
+/// Decodes from `start` on and returns the instruction whose bytes include `at`.
+priv fn insn_covering(bin: binary.Binary, start: u64, at: u64) -> Option<x86.Insn> {
+    let .Some(bits) = bin.bits() else { return .None }
+    let code = bin.bytes_at(start)
+    let last = at - start
+    code = code[..std.num.min(code.len(), last + 15)]
+    let k: u64 = 0
+    while k < code.len() {
+        let i = x86.decode(bits, code, k, start.wrapping_add(k))
+        k += i.len
+        if start.wrapping_add(k) > at { return if i.status is .Ok { .Some(i) } else { .None } }
+    }
+    .None
+}
+
+/// Where the near branch or RIP-relative operand of the instruction at `va` points, if it has one.
+pub fn insn_target(bin: binary.Binary, va: u64) -> Option<u64> {
+    let .Some(i) = insn_covering(bin, va, va) else { return .None }
+    match i.flow {
+        .Call | .Cond | .Jump => if i.target != 0 { .Some(i.target) } else { .None },
+        _ => if i.ip_rel { .Some(i.disp) } else { .None },
+    }
+}

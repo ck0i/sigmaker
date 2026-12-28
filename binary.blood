@@ -1,0 +1,485 @@
+/// Loads PE, ELF, Mach-O and raw images into one model and answers address questions about them.
+namespace sigmaker.binary
+
+@derive(Copy, Eq)
+pub enum Format { Pe64, Pe32, Elf64, Elf32, MachO64, MachO32, Raw }
+
+@derive(Eq)
+pub enum Arch { X64, X86, Unsupported(str) }
+
+pub struct Section {
+    pub name: str
+    pub va: u64
+    pub rva: u64
+    pub vsize: u64
+    pub file_offset: u64
+    /// Bytes present in the file, never past its end.
+    pub file_len: u64
+    pub executable: bool
+    pub readable: bool
+    pub writable: bool
+}
+
+pub struct Symbol {
+    pub name: str
+    pub va: u64
+    pub size: Option<u64>
+    pub executable: bool
+    pub is_export: bool
+}
+
+/// One x64 function range from the exception directory.
+@derive(Copy)
+pub struct Pdata {
+    pub begin_rva: u32
+    pub end_rva: u32
+    pub unwind_rva: u32
+}
+
+/// Bytes the loader patches when the image moves.
+@derive(Copy, Eq, std.Ord)
+pub struct Reloc {
+    pub rva: u64
+    pub len: u64
+}
+
+pub struct Binary {
+    pub path: str
+    /// The whole file, borrowed from the caller.
+    pub data: [u8]
+    pub format: Format
+    pub arch: Arch
+    pub image_base: u64
+    pub size_of_image: u64
+    pub min_va: u64
+    pub max_va: u64
+    pub entry_va: Option<u64>
+    /// Sorted by address.
+    pub sections: Vec<Section>
+    /// Sorted by address, without duplicates.
+    pub relocs: Vec<Reloc> = []
+    pub symbols: Vec<Symbol> = []
+    pub pdata: Vec<Pdata> = []
+    /// Hash tables with open addressing. A slot holds a position in `symbols` plus one, or 0.
+    priv by_va: Vec<u32> = []
+    priv by_name: Vec<u32> = []
+}
+
+/// Which address space a prefix such as `rva:` selects.
+@derive(Copy, Eq)
+pub enum Space { Symbol, Va, Rva, Offset }
+
+@derive(Copy)
+pub struct Prefixed {
+    pub space: Space
+    pub rest: view str
+}
+
+/// Reads the headers and tables of an image. `data` must outlive the result.
+pub fn load(path: str, data: [u8], opts: sigmaker.LoadOptions) -> Binary from { data } fails { sigmaker.Fail } {
+    if opts.raw { return finish(raw(path, data, opts)) }
+    let kind = kind_of(data) catch {
+        sigmaker.Fail { why } => fail sigmaker.Fail { why: "failed to parse binary '$path': $why (use --raw for raw blobs)" }
+    }
+    let b = match kind {
+        .Known(f) if f is .Pe64 | .Pe32 => pe(path, data, f, opts) catch {
+            sigmaker.Fail { why } => fail sigmaker.Fail { why: "invalid PE image '$path': $why" }
+        },
+        _ if opts.mapped => fail sigmaker.Fail { why: "'$path' is not a valid PE32/PE32+ image for --mapped" },
+        .Known(f) => try { if f is .Elf64 | .Elf32 { elf(path, data, f, opts)? } else { macho(path, data, f, opts)? } } catch {
+            sigmaker.Fail { why } => fail sigmaker.Fail { why: "failed to parse binary '$path': $why" }
+        },
+        .Other(name) => fail sigmaker.Fail {
+            why: "unsupported binary container format $name for '$path' (supported: PE, ELF, Mach-O, --raw)"
+        },
+    }
+    finish(move b)
+}
+
+/// A container this program loads, or the name of one it only recognizes.
+priv enum Kind { Known(Format), Other(str) }
+
+const BIGOBJ_CLASS: [u8; 16] = [
+    0xC7, 0xA1, 0xBA, 0xD1, 0xEE, 0xBA, 0xA9, 0x4B, 0xAF, 0x20, 0xFA, 0xF6, 0x6A, 0xA4, 0xDC, 0xB8
+]
+
+priv fn kind_of(data: [u8]) -> Kind fails { sigmaker.Fail } {
+    if data.len() < 16 { fail sigmaker.Fail { why: "Could not read file magic" } }
+    if data.starts_with(b"dyld_v1 ") { return .Other("DyldCache") }
+    if data.starts_with(b"MZ") {
+        return match pe_magic(data) {
+            0x10B => .Known(.Pe32),
+            0x20B => .Known(.Pe64),
+            _ => fail sigmaker.Fail { why: "Unknown MS-DOS file" },
+        }
+    }
+    match std.bytes.load_u32_be(data, 0) {
+        0x7F45_4C46 if data[4] == 1 => return .Known(.Elf32),
+        0x7F45_4C46 if data[4] == 2 => return .Known(.Elf64),
+        0xFEED_FACE | 0xCEFA_EDFE => return .Known(.MachO32),
+        0xFEED_FACF | 0xCFFA_EDFE => return .Known(.MachO64),
+        0xCAFE_BABE => return .Other("MachOFat32"),
+        0xCAFE_BABF => return .Other("MachOFat64"),
+        0x0000_FFFF if data[4] == 0 && data[5] == 0 => return .Other("CoffImport"),
+        0x0000_FFFF if data[4] == 2 && data[5] == 0 => {
+            if data.len() >= 32 && data[12..28].eq(BIGOBJ_CLASS) { return .Other("CoffBig") }
+            fail sigmaker.Fail { why: "Unknown anon object file" }
+        },
+        _ => {},
+    }
+    match std.bytes.load_u16_le(data, 0) {
+        0x01C4 | 0xAA64 | 0xA641 | 0x014C | 0x8664 => .Other("Coff"),
+        _ => fail sigmaker.Fail { why: "Unknown file magic" },
+    }
+}
+
+priv fn raw(path: str, data: [u8], opts: sigmaker.LoadOptions) -> Binary {
+    let base = opts.image_base ?? 0
+    let len = data.len()
+    Binary {
+        path: path.clone(), data, format: .Raw, arch: if opts.raw_bits == 32 { .X86 } else { .X64 },
+        image_base: base, size_of_image: len, min_va: base, max_va: base.saturating_add(len), entry_va: .Some(base),
+        sections: [Section {
+            name: ".raw", va: base, rva: 0, vsize: len, file_offset: 0, file_len: len,
+            executable: true, readable: true, writable: false,
+        }],
+    }
+}
+
+/// An ELF or Mach-O image, whose extent follows from its sections.
+priv fn sectioned(
+    path: str, data: [u8], format: Format, move arch: Arch, base: u64, entry_va: Option<u64>,
+    move sections: Vec<Section>, move symbols: Vec<Symbol>,
+) -> Binary {
+    let min_va = if sections.is_empty() { base } else { std.u64.MAX }
+    for s in sections { min_va = std.num.min(min_va, s.va) }
+    let max_va = if sections.is_empty() { base } else { end_of(sections) }
+    Binary {
+        path: path.clone(), data, format, arch, image_base: base, size_of_image: max_va.saturating_sub(base),
+        min_va, max_va, entry_va, sections, symbols,
+    }
+}
+
+priv fn end_of(sections: [Section]) -> u64 {
+    let end: u64 = 0
+    for s in sections { end = std.num.max(end, s.va.saturating_add(s.vsize)) }
+    end
+}
+
+/// Puts the tables in order and marks which symbols are code.
+priv fn finish(move b: Binary) -> Binary {
+    b.sections.sort_by({ x, y => x.va.cmp(y.va) })
+    for s in mut b.symbols {
+        if find_section(b.sections, s.va) is .Some(i) { s.executable = b.sections[i].executable }
+    }
+    b.by_va = Vec.filled(slots(b.symbols.len()), 0)
+    for i in 0..b.symbols.len() {
+        let va = b.symbols[i].va
+        let at = probe(b.by_va, mix(va), { j => b.symbols[j].va == va })
+        // An export wins over whatever else shares its address.
+        if b.by_va[at] == 0 || b.symbols[i].is_export && !b.symbols[b.by_va[at].to_u64() - 1].is_export {
+            b.by_va[at] = (i + 1).to_u32()
+        }
+    }
+    b
+}
+
+/// Hashes every symbol name so that `resolve` stops searching the whole table. Results are the same without it.
+/// The loader leaves this to the caller, who owns the image: call it before sharing the `Binary` with parallel work
+/// that resolves more than a few names.
+pub fn Binary.index_names(mut b: Binary) {
+    if !b.by_name.is_empty() { return }
+    b.by_name = Vec.filled(slots(b.symbols.len()), 0)
+    for i in 0..b.symbols.len() {
+        let name: view str = b.symbols[i].name
+        let at = probe(b.by_name, name_hash(name), { j => b.symbols[j].name == name })
+        if b.by_name[at] == 0 { b.by_name[at] = (i + 1).to_u32() }
+    }
+}
+
+/// A power of two that leaves at least half of the table free.
+priv fn slots(count: u64) -> u64 {
+    let n: u64 = 2
+    while n < count * 2 { n *= 2 }
+    n
+}
+
+priv fn mix(x: u64) -> u64 { x.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32 }
+
+priv fn name_hash(name: [u8]) -> u64 { std.slice.hash(name) }
+
+/// The slot of the entry that `same` accepts, or the free one where it belongs.
+priv fn probe(table: [u32], hash: u64, same: u64 -> bool) -> u64 {
+    let mask = table.len() - 1
+    let at = hash & mask
+    while table[at] != 0 && !same(table[at].to_u64() - 1) { at = (at + 1) & mask }
+    at
+}
+
+priv fn find_section(sections: [Section], va: u64) -> Option<u64> {
+    let i = std.slice.partition_point(sections, { s => s.va <= va })
+    if i == 0 { return .None }
+    let s: view Section = sections[i - 1]
+    if va < s.va.saturating_add(std.num.max(s.vsize, s.file_len)) { .Some(i - 1) } else { .None }
+}
+
+/// The machine word size, unless the code is for a processor this program can't decode.
+pub fn Binary.bits(b: Binary) -> Option<u32> {
+    match b.arch {
+        .X64 => .Some(64),
+        .X86 => .Some(32),
+        .Unsupported(_) => .None,
+    }
+}
+
+pub fn Binary.require_x86(b: Binary) -> u32 fails { sigmaker.Fail } {
+    let .Some(bits) = b.bits() else {
+        let arch = b.arch.debug()
+        fail sigmaker.Fail {
+            why: "unsupported architecture '$arch' for instruction decoding (only x86 and x64 are supported; 'scan' works on any arch)"
+        }
+    }
+    bits
+}
+
+pub fn Binary.section_bytes(b: Binary, s: Section) -> [u8] { b.data[s.file_offset..s.file_offset + s.file_len] }
+
+/// The position in `sections` of the one that covers `va`.
+pub fn Binary.section_at(b: Binary, va: u64) -> Option<u64> { find_section(b.sections, va) }
+
+/// Everything in the file from `va` to the end of its section, empty when the file has no bytes there.
+pub fn Binary.bytes_at(b: Binary, va: u64) -> [u8] {
+    let .Some(i) = find_section(b.sections, va) else { return b.data[..0] }
+    let bytes = b.section_bytes(b.sections[i])
+    bytes[std.num.min(va - b.sections[i].va, bytes.len())..]
+}
+
+/// Exactly `len` bytes, or none when the section ends earlier.
+pub fn Binary.read_rva(b: Binary, rva: u64, len: u64) -> [u8] {
+    let bytes = b.bytes_at(b.image_base.checked_add(rva) ?? return b.data[..0])
+    if len <= bytes.len() { bytes[..len] } else { bytes[..0] }
+}
+
+pub fn Binary.file_offset(b: Binary, va: u64) -> Option<u64> {
+    let s: view Section = b.sections[find_section(b.sections, va)?]
+    if va - s.va < s.file_len { .Some(s.file_offset + (va - s.va)) } else { .None }
+}
+
+pub fn Binary.rva(b: Binary, va: u64) -> u64 { va.wrapping_sub(b.image_base) }
+
+priv fn in_image(b: Binary, va: u64) -> bool { va >= b.min_va && va < b.max_va }
+
+/// Whether `va` is inside the image. An image near address 0 doesn't claim the first 64 KiB, where small constants live.
+pub fn Binary.in_image_non_trivial(b: Binary, va: u64) -> bool {
+    in_image(b, va) && (va >= 0x1_0000 || b.min_va >= 0x1_0000)
+}
+
+/// Bit `i` is set when a relocation covers byte `va + i`, for the first 16 of `len` bytes.
+pub fn Binary.reloc_mask(b: Binary, va: u64, len: u64) -> u16 {
+    if b.relocs.is_empty() || va < b.image_base { return 0 }
+    let rva = va - b.image_base
+    let end = rva.saturating_add(std.num.min(len, 16))
+    // A relocation that starts before `rva` can still reach into the range.
+    let i = std.slice.partition_point(b.relocs, { r => r.rva < rva }).saturating_sub(1)
+    let mask: u16 = 0
+    while i < b.relocs.len() && b.relocs[i].rva < end {
+        let r = b.relocs[i]
+        for at in std.num.max(r.rva, rva)..std.num.min(r.rva + r.len, end) { mask |= 1 << (at - rva).to_u16() }
+        i += 1
+    }
+    mask
+}
+
+/// The symbol that starts at `va`, an export if there is one.
+pub fn Binary.symbol_at(b: Binary, va: u64) -> Option<view Symbol> {
+    let slot = b.by_va[probe(b.by_va, mix(va), { j => b.symbols[j].va == va })]
+    if slot == 0 { .None } else { .Some(b.symbols[slot.to_u64() - 1]) }
+}
+
+/// The address of the first symbol called `name`.
+priv fn symbol_named(b: Binary, name: view str) -> Option<u64> {
+    if b.by_name.is_empty() {
+        for s in b.symbols { if s.name == name { return .Some(s.va) } }
+        return .None
+    }
+    let slot = b.by_name[probe(b.by_name, name_hash(name), { j => b.symbols[j].name == name })]
+    if slot == 0 { .None } else { .Some(b.symbols[slot.to_u64() - 1].va) }
+}
+
+/// Positions of the sections with file contents that `all`, `exec`, `code` or `section:<name>` selects.
+pub fn Binary.scan_sections(b: Binary, scope: str) -> Vec<u64> fails { sigmaker.Fail } {
+    let s = sigmaker.trim(scope)
+    let all = s.eq_ignore_ascii_case("all")
+    let exec = s.eq_ignore_ascii_case("exec") || s.eq_ignore_ascii_case("code")
+    let name: view str = if s.starts_with("section:") { s[8..] } else if s.starts_with("sec:") { s[4..] } else { s[..0] }
+    if !all && !exec && name.is_empty() {
+        fail sigmaker.Fail {
+            why: if s == "section:" || s == "sec:" { "empty section name in --scope" }
+                else { "invalid --scope '$scope' (expected 'all', 'exec', or 'section:<name>')" }
+        }
+    }
+    let out: Vec<u64> = []
+    for i in 0..b.sections.len() {
+        let c: view Section = b.sections[i]
+        if c.file_len > 0 && (all || exec && c.executable || !exec && c.name.eq_ignore_ascii_case(name)) { out.push(i) }
+    }
+    if out.is_empty() {
+        if all || exec { fail sigmaker.Fail { why: "no non-empty sections match scan scope" } }
+        let names = std.text.join([c.name.clone() for c in b.sections], ", ")
+        fail sigmaker.Fail { why: "section '$name' not found or empty (available: $names)" }
+    }
+    out
+}
+
+/// Splits `rva:0x1000` into its address space and the rest. Text before a colon that names no space gives `.None`.
+pub fn split_addr_prefix(s: str) -> Option<Prefixed> {
+    let colon = s.find(":") catch { NotFound => return .None }
+    let tag = std.text.ascii_lower_str(sigmaker.trim(s[..colon]).to_owned())
+    let space: Space = match tag {
+        "sym" => .Symbol,
+        "va" => .Va,
+        "rva" => .Rva,
+        "off" | "file" | "fo" => .Offset,
+        _ => return .None,
+    }
+    .Some(Prefixed { space, rest: s[colon + 1..] })
+}
+
+/// Turns a virtual address, a `+` or `rva:` offset into the image, an `off:` file offset, or `symbol+offset` into a
+/// virtual address. `mode` says what a bare number means.
+pub fn Binary.resolve(b: Binary, raw: str, mode: sigmaker.AddrMode) -> u64 fails { sigmaker.Fail } {
+    let s = sigmaker.trim(raw)
+    if s.is_empty() { fail sigmaker.Fail { why: "empty address/target" } }
+    if s.starts_with("+") { return from_rva(b, s, hex(s[1..])?)? }
+    if split_addr_prefix(s) is .Some(p) {
+        return match p.space {
+            .Symbol => symbol_expr(b, p.rest)?,
+            .Va => hex(p.rest)?,
+            .Rva => from_rva(b, s, hex(p.rest)?)?,
+            .Offset => from_offset(b, hex(p.rest)?)?,
+        }
+    }
+    // A symbol called `add` wins over the number 0xADD.
+    if !s.starts_with("0x") && !s.starts_with("0X") && (try symbol_expr(b, s)) is .Ok(va) { return va }
+    let n = hex(s) catch {
+        sigmaker.Fail { .. } => fail sigmaker.Fail { why: "unknown symbol or invalid address '$s'" }
+    }
+    match mode {
+        .Va => n,
+        .Rva => from_rva(b, s, n)?,
+        .Offset => from_offset(b, n)?,
+        .Auto => {
+            let va = b.image_base.saturating_add(n)
+            if !in_image(b, n) && in_image(b, va) { va } else { n }
+        },
+    }
+}
+
+priv fn from_rva(b: Binary, s: str, rva: u64) -> u64 fails { sigmaker.Fail } {
+    b.image_base.checked_add(rva) catch { std.Overflow => fail sigmaker.Fail { why: "RVA overflow: $s" } }
+}
+
+priv fn from_offset(b: Binary, off: u64) -> u64 fails { sigmaker.Fail } {
+    for s in b.sections {
+        if off >= s.file_offset && off - s.file_offset < s.file_len { return s.va.wrapping_add(off - s.file_offset) }
+    }
+    let digits = std.text.fmt_hex_u64_upper(off, 0)
+    fail sigmaker.Fail { why: "file offset 0x$digits is not mapped to any section" }
+}
+
+priv fn symbol_expr(b: Binary, expr: view str) -> u64 fails { sigmaker.Fail } {
+    let s = sigmaker.trim(expr)
+    if symbol_named(b, s) is .Some(va) { return va }
+    let plus = (try s.rfind("+")).ok()
+    let cut = plus ?? s.rfind("-") ?? s.len()
+    let delta = if cut < s.len() { hex(sigmaker.trim(s[cut + 1..]))? } else { 0 }
+    let name = if cut < s.len() { sigmaker.trim(s[..cut]) } else { s }
+    let .Some(va) = symbol_named(b, name) else { fail sigmaker.Fail { why: "symbol '$name' not found" } }
+    if plus.is_some() { va.wrapping_add(delta) } else { va.wrapping_sub(delta) }
+}
+
+priv fn hex(s: str) -> u64 fails { sigmaker.Fail } {
+    let t = sigmaker.trim(s)
+    sigmaker.parse_uint(sigmaker.hex_digits(t) ?? t, 16) catch {
+        sigmaker.Fail { why } => fail sigmaker.Fail { why: "invalid hex '$s': $why" }
+    }
+}
+
+/// The lower-case name used in JSON.
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Pe64 => "pe64",
+        .Pe32 => "pe32",
+        .Elf64 => "elf64",
+        .Elf32 => "elf32",
+        .MachO64 => "mach-o64",
+        .MachO32 => "mach-o32",
+        .Raw => "raw",
+    }
+}
+
+/// The name used in text output.
+pub fn Format.debug(f: Format) -> str {
+    match f {
+        .Pe64 => "Pe64",
+        .Pe32 => "Pe32",
+        .Elf64 => "Elf64",
+        .Elf32 => "Elf32",
+        .MachO64 => "MachO64",
+        .MachO32 => "MachO32",
+        .Raw => "Raw",
+    }
+}
+
+/// The name used in text output, such as `X64` or `Unsupported("Aarch64")`.
+pub fn Arch.debug(a: Arch) -> str {
+    match a {
+        .X64 => "X64",
+        .X86 => "X86",
+        .Unsupported(name) => "Unsupported(\"$name\")",
+    }
+}
+
+/// Reads the integers of one file: `big` is the byte order, `word` the size of an address in bytes.
+@derive(Copy)
+priv struct Reader {
+    data: [u8]
+    big: bool = false
+    word: u64 = 8
+}
+
+priv fn u16_at(r: Reader, at: u64) -> u64 {
+    (if r.big { std.bytes.load_u16_be(r.data, at) } else { std.bytes.load_u16_le(r.data, at) }).to_u64()
+}
+
+priv fn u32_at(r: Reader, at: u64) -> u64 {
+    (if r.big { std.bytes.load_u32_be(r.data, at) } else { std.bytes.load_u32_le(r.data, at) }).to_u64()
+}
+
+priv fn u64_at(r: Reader, at: u64) -> u64 {
+    if r.big { std.bytes.load_u64_be(r.data, at) } else { std.bytes.load_u64_le(r.data, at) }
+}
+
+priv fn word_at(r: Reader, at: u64) -> u64 { if r.word == 8 { u64_at(r, at) } else { u32_at(r, at) } }
+
+/// Refuses a table of `count` items of `size` bytes at `at` that runs past the end of the file.
+priv fn need(data: [u8], at: u64, count: u64, size: u64, why: str) fails { sigmaker.Fail } {
+    if at > data.len() || count > (data.len() - at) / size { fail sigmaker.Fail { why: why.clone() } }
+}
+
+/// The NUL-terminated UTF-8 text at `at` in a string table that ends at `end`.
+priv fn text_at(data: [u8], at: u64, end: u64) -> Option<str> {
+    if at > end || end > data.len() { return .None }
+    let to = data.find_byte(at, end, 0)
+    if to == end { return .None }
+    (try data[at..to].to_str()).ok()
+}
+
+/// A fixed-size name field up to its first NUL.
+priv fn name_field(data: [u8], at: u64, size: u64) -> [u8] { data[at..data.find_byte(at, at + size, 0)] }
+
+/// The part of a header-supplied file range that the file and the section's size leave.
+priv fn clamp(data: [u8], offset: u64, len: u64, vsize: u64) -> (u64, u64) {
+    let from = std.num.min(offset, data.len())
+    (from, std.num.min(std.num.min(len, vsize), data.len() - from))
+}

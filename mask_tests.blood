@@ -1,0 +1,63 @@
+namespace sigmaker
+
+/// Masks one instruction at the start of a raw image that `pad` bytes of padding extend.
+priv fn masked(bits: u32, base: u64, pad: u64, insn: [u8], mode: MaskMode) -> str fails { Fail } {
+    let image = insn.to_vec()
+    for _ in 0..pad { image.push(0x90) }
+    let bin = binary.load("test.bin", image, LoadOptions { raw: true, raw_bits: bits, image_base: .Some(base) })?
+    let s = Stream.decode(bin, Functions {}, base, insn.len(), .None, mode, true)?
+    s.sig.pattern().ida(false)
+}
+
+test "32-bit operands are kept unless they point into the image" {
+    let base: u64 = 0x40_0000
+    // sub esp, 0x90 is SigMakerEx's canonical example of a constant to keep.
+    assert masked(32, base, 0x10000, b"\x81\xEC\x90\x00\x00\x00", .Ex)? == "81 EC 90 00 00 00"
+    assert masked(32, base, 0x10000, b"\xE8\x10\x00\x00\x00", .Ex)? == "E8 ?? ?? ?? ??"
+    // mov eax, [0x405000]; push 0x401234; push 0x12345678
+    assert masked(32, base, 0x10000, b"\xA1\x00\x50\x40\x00", .Ex)? == "A1 ?? ?? ?? ??"
+    assert masked(32, base, 0x10000, b"\x68\x34\x12\x40\x00", .Ex)? == "68 ?? ?? ?? ??"
+    assert masked(32, base, 0x10000, b"\x68\x78\x56\x34\x12", .Ex)? == "68 78 56 34 12"
+    // mov eax, fs:[0x30]
+    assert masked(32, 0, 0x1000, b"\x64\xA1\x30\x00\x00\x00", .Ex)? == "64 A1 30 00 00 00"
+}
+
+test "64-bit operands follow the mask mode" {
+    let base: u64 = 0x1_4000_0000
+    // lea rax, [rip+0x100] is masked even when it points outside a partial dump.
+    assert masked(64, base, 0x10000, b"\x48\x8D\x05\x00\x01\x00\x00", .Ex)? == "48 8D 05 ?? ?? ?? ??"
+    assert masked(64, base, 0, b"\x48\x8D\x05\x00\x01\x00\x00", .Ex)? == "48 8D 05 ?? ?? ?? ??"
+    // mov dword [rip+0x100], 1
+    let store = b"\xC7\x05\x00\x01\x00\x00\x01\x00\x00\x00"
+    assert masked(64, base, 0x10000, store, .Ex)? == "C7 05 ?? ?? ?? ?? 01 00 00 00"
+    assert masked(64, base, 0x10000, store, .Compat)? == "C7 05 ?? ?? ?? ?? ?? ?? ?? ??"
+    // mov eax, [rcx+0x1A8]
+    let field = b"\x8B\x81\xA8\x01\x00\x00"
+    assert masked(64, base, 0x10000, field, .Ex)? == "8B 81 A8 01 00 00"
+    assert masked(64, base, 0x10000, field, .Aggressive)? == "8B 81 ?? ?? ?? ??"
+    // call [rax+0x18]; call rax; mov rax, gs:[0x60]
+    assert masked(64, base, 0x10000, b"\xFF\x50\x18", .Ex)? == "FF 50 ??"
+    assert masked(64, base, 0x10000, b"\xFF\xD0", .Ex)? == "FF D0"
+    assert masked(64, base, 0x10000, b"\x65\x48\x8B\x04\x25\x60\x00\x00\x00", .Ex)? == "65 48 8B 04 25 60 00 00 00"
+}
+
+test "64-bit immediates are masked only inside the image, also at kernel bases" {
+    let kernel: u64 = 0xFFFF_F800_1000_0000
+    assert masked(64, 0x1_4000_0000, 0x10000, b"\x48\xB8\x00\x10\x00\x40\x01\x00\x00\x00", .Ex)? == "48 B8 ?? ?? ?? ?? ?? ?? ?? ??"
+    assert masked(64, 0x1_4000_0000, 0x10000, b"\x48\xB8\xEF\xBE\xAD\xDE\xEF\xBE\xAD\xDE", .Ex)? == "48 B8 EF BE AD DE EF BE AD DE"
+    assert masked(64, kernel, 0x10000, b"\x48\xB8\x00\x05\x00\x10\x00\xF8\xFF\xFF", .Ex)? == "48 B8 ?? ?? ?? ?? ?? ?? ?? ??"
+    assert masked(64, kernel, 0x10000, b"\x48\x8B\x45\xF0", .Ex)? == "48 8B 45 F0"
+}
+
+test "only jumps inside the function's chunk are stable" {
+    let base: u64 = 0x1_4000_1000
+    // je +6 (inside), je +0x40 (outside), je short +4
+    let code: Vec<u8> = b"\x0F\x84\x06\x00\x00\x00\x0F\x84\x40\x00\x00\x00\x74\x04"
+    for _ in 0..0xF0 { code.push(0x90) }
+    let bin = binary.load("test.bin", code, LoadOptions { raw: true, image_base: .Some(base) })?
+    let scope = JumpScope { start: base, end: base + 0x20, entry: base }
+    let known = Stream.decode(bin, Functions {}, base, 14, .Some(scope), .Ex, true)?
+    assert known.sig.pattern().ida(true) == "0F 84 06 00 00 00 0F 84 ? ? ? ? 74 04"
+    let unknown = Stream.decode(bin, Functions {}, base, 14, .None, .Ex, true)?
+    assert unknown.sig.pattern().ida(true) == "0F 84 ? ? ? ? 0F 84 ? ? ? ? 74 04"
+}

@@ -1,0 +1,186 @@
+/// Byte signatures: the parser and the text styles.
+namespace sigmaker
+
+/// Mask bytes are 0xFF for a concrete byte and 0 for a wildcard.
+pub struct Sig {
+    pub bytes: Vec<u8> = []
+    pub mask: Vec<u8> = []
+}
+
+/// A borrowed signature. Both slices have the same length.
+@derive(Copy)
+pub struct Pattern {
+    pub bytes: [u8]
+    pub mask: [u8]
+}
+
+pub fn Sig.pattern(s: Sig) -> Pattern { Pattern { bytes: s.bytes, mask: s.mask } }
+
+pub fn Sig.push(mut s: Sig, byte: u8, concrete: bool) {
+    s.bytes.push(if concrete { byte } else { 0xCC })
+    s.mask.push(if concrete { 0xFF } else { 0 })
+}
+
+/// Drops trailing wildcards.
+pub fn Sig.trim(mut s: Sig) {
+    let n = concrete_end(s.mask)
+    s.bytes.truncate(n)
+    s.mask.truncate(n)
+}
+
+/// One past the last concrete byte, 0 if there is none.
+pub fn concrete_end(mask: [u8]) -> u64 {
+    let n = mask.len()
+    while n > 0 && mask[n - 1] == 0 { n -= 1 }
+    n
+}
+
+pub fn wildcards(mask: [u8]) -> u64 { std.bytes.count_byte(mask, 0) }
+
+/// Leading pattern bytes that `hay` satisfies. Wildcards match any byte that exists, so running
+/// out of `hay` ends the match even inside a run of wildcards.
+@inline
+pub fn Pattern.match_len(p: Pattern, hay: [u8]) -> u64 {
+    let n = std.num.min(hay.len(), p.bytes.len())
+    let i: u64 = 0
+    while i + 8 <= n {
+        let diff = (hay.load_u64_le(i) ^ p.bytes.load_u64_le(i)) & p.mask.load_u64_le(i)
+        if diff != 0 { return i + diff.trailing_zeros() / 8 }
+        i += 8
+    }
+    while i < n && (hay[i] ^ p.bytes[i]) & p.mask[i] == 0 { i += 1 }
+    i
+}
+
+/// `48 8B ?? 05`, or with single `?` wildcards.
+pub fn Pattern.ida(p: Pattern, short: bool) -> str {
+    let out = std.text.with_capacity(p.bytes.len() * 3)
+    for i in 0..p.bytes.len() {
+        if i > 0 { out.push(" ") }
+        if p.mask[i] != 0 { out.push_hex_u64_upper(p.bytes[i].to_u64(), 2) } else { out.push(if short { "?" } else { "??" }) }
+    }
+    out
+}
+
+/// `\x48\x8B\xCC` and `xx?`.
+pub fn Pattern.code(p: Pattern, wildcard: u8) -> (str, str) {
+    let bytes = std.text.with_capacity(p.bytes.len() * 4)
+    let mask = std.text.with_capacity(p.bytes.len())
+    for i in 0..p.bytes.len() {
+        let hit = p.mask[i] != 0
+        bytes.push("\\x")
+        bytes.push_hex_u64_upper((if hit { p.bytes[i] } else { wildcard }).to_u64(), 2)
+        mask.push(if hit { "x" } else { "?" })
+    }
+    (bytes, mask)
+}
+
+/// `{0x48,0x8B,0xAE}`
+pub fn Pattern.array(p: Pattern, wildcard: u8) -> str {
+    let out = std.text.with_capacity(p.bytes.len() * 5 + 2)
+    out.push("{")
+    for i in 0..p.bytes.len() {
+        if i > 0 { out.push(",") }
+        out.push("0x")
+        out.push_hex_u64_upper((if p.mask[i] != 0 { p.bytes[i] } else { wildcard }).to_u64(), 2)
+    }
+    out.push("}")
+    out
+}
+
+/// `const BYTE name[]={0x48,0x8B,0xAE};`
+pub fn Pattern.inline(p: Pattern, wildcard: u8, name: Option<str>) -> str {
+    let ident = c_ident(if name is .Some(n) { n } else { "" })
+    "const BYTE $ident[]=${p.array(wildcard)};"
+}
+
+priv fn c_ident(name: str) -> str {
+    if name.is_empty() { return "name_me" }
+    let out = ""
+    if std.text.is_ascii_digit(name.byte(0)) { out.push("_") }
+    for c in name.chars() {
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_') { out.push_char(c) } else { out.push("_") }
+    }
+    out
+}
+
+pub fn Pattern.styled(p: Pattern, style: SigStyle, d: JobDefaults, name: Option<str>) -> str {
+    match style {
+        .Ida => p.ida(false),
+        .IdaShort => p.ida(true),
+        .Code => {
+            let (bytes, mask) = p.code(d.code_wildcard)
+            "\"$bytes\", \"$mask\""
+        },
+        .Inline => p.inline(d.mask_byte, name),
+    }
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C }
+
+/// A byte as the Latin-1 character it stands for in messages.
+priv fn latin(c: u8) -> str { std.text.from_scalar(c.to_u32()) }
+
+priv fn hex_pair(hi: u8, lo: u8) -> u8 fails { Fail } {
+    for c in [hi, lo] {
+        if digit(c) > 15 { fail Fail { why: "invalid hex digit '${latin(c)}'" } }
+    }
+    (digit(hi) * 16 + digit(lo)).to_u8()
+}
+
+/// Parses `48 89 5C ?? 57`, `48 89 ? 57` or `code:\x48\x89\xCC|xx?`.
+pub fn Sig.parse(input: str) -> Sig fails { Fail } {
+    let s: view str = trim(input)
+    if s.is_empty() { fail Fail { why: "empty signature pattern" } }
+    if s.starts_with("code:") { return parse_code(s[5..])? }
+    let sig = Sig {}
+    let b: [u8] = s
+    let at: u64 = 0
+    while at < b.len() {
+        let from = at
+        while at < b.len() && !is_blank(b[at]) && b[at] != ',' { at += 1 }
+        let token: view str = s[from..at]
+        at += 1
+        if token.is_empty() { continue }
+        if token == "?" || token == "??" {
+            sig.push(0, false)
+            continue
+        }
+        let hex = b[from..from + token.len()]
+        if hex.starts_with(b"0x") || hex.starts_with(b"0X") { hex = hex[2..] }
+        if hex.len() != 2 { fail Fail { why: "invalid pattern token '$token' (expected hex byte or '?' / '??')" } }
+        sig.push(hex_pair(hex[0], hex[1])?, true)
+    }
+    if sig.bytes.is_empty() { fail Fail { why: "empty signature pattern" } }
+    sig
+}
+
+priv fn parse_code(s: str) -> Sig fails { Fail } {
+    let bar = s.find("|") catch { _ => fail Fail { why: "code: pattern must be formatted as 'code:\\xAA\\xBB|xx'" } }
+    let text: [u8] = trim(s[..bar])
+    let mask: [u8] = trim(s[bar + 1..])
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text[i]
+        i += 1
+        if is_blank(c) { continue }
+        if c != '\\' { fail Fail { why: "unexpected char '${latin(c)}' in code: pattern" } }
+        if i == text.len() { fail Fail { why: "truncated escape in code: pattern" } }
+        if text[i] | 0x20 != 'x' { fail Fail { why: "expected \\x in code: pattern, got \\${latin(text[i])}" } }
+        if i + 2 >= text.len() { fail Fail { why: "truncated \\x escape" } }
+        bytes.push(hex_pair(text[i + 1], text[i + 2])?)
+        i += 3
+    }
+    if bytes.len() != mask.len() {
+        fail Fail { why: "code: pattern byte count (${bytes.len()}) != mask length (${mask.len()})" }
+    }
+    if bytes.is_empty() { fail Fail { why: "empty code: pattern" } }
+    let sig = Sig {}
+    for i in 0..mask.len() {
+        let m = mask[i]
+        if m != '?' && m | 0x20 != 'x' { fail Fail { why: "invalid mask char '${latin(m)}' (expected 'x' or '?')" } }
+        sig.push(bytes[i], m != '?')
+    }
+    sig
+}

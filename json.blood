@@ -1,0 +1,986 @@
+/// JSON read and written the way serde_json does it, down to the wording and position of every error.
+namespace sigmaker.json
+
+/// An id chosen by the client, echoed back with its original JSON type.
+@derive(Eq)
+pub enum JobId {
+    /// The number as it is printed.
+    Number(str)
+    Text(str)
+}
+
+/// One job as the client wrote it. What it leaves out or sets to `null` is `.None`.
+pub struct JobRequest {
+    pub id: Option<JobId> = .None
+    pub op: Option<sigmaker.Op> = .None
+    pub target: Option<str> = .None
+    pub start: Option<str> = .None
+    pub end: Option<str> = .None
+    pub size: Option<u64> = .None
+    pub pattern: Option<str> = .None
+    pub mask: Option<str> = .None
+    pub criteria: Option<sigmaker.Criteria> = .None
+    pub mask_mode: Option<sigmaker.MaskMode> = .None
+    pub style: Option<sigmaker.SigStyle> = .None
+    pub min_bytes: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+    pub max_entry_bytes: Option<u64> = .None
+    pub max_scan_refs: Option<u64> = .None
+    pub max_func_bytes: Option<u64> = .None
+    pub no_xref: Option<bool> = .None
+    pub xref_backward: Option<bool> = .None
+    pub xref_lea: Option<bool> = .None
+    pub check_unique: Option<bool> = .None
+    pub no_trim: Option<bool> = .None
+    pub limit: Option<u64> = .None
+    pub count_only: Option<bool> = .None
+    pub resolve_xref: Option<bool> = .None
+    pub offset: Option<i64> = .None
+}
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Uint(u64)
+    /// A negative integer.
+    Int(i64)
+    Float(f64)
+    Text(str)
+    Array(Vec<Value>)
+    /// Sorted by key, each key once.
+    Object(Vec<Member>)
+}
+
+pub struct Member {
+    pub key: str
+    pub value: Value
+}
+
+/// The fields of `JobRequest` in the order a JSON array gives them.
+priv const FIELDS: [str; 25] = [
+    "id", "op", "target", "start", "end", "size", "pattern", "mask", "criteria", "mask_mode", "style",
+    "min_bytes", "max_bytes", "max_entry_bytes", "max_scan_refs", "max_func_bytes", "no_xref", "xref_backward",
+    "xref_lea", "check_unique", "no_trim", "limit", "count_only", "resolve_xref", "offset",
+]
+
+priv const OPS: [(str, sigmaker.Op); 5] = [
+    ("func", .Func), ("addr", .Addr), ("range", .Range), ("xref", .Xref), ("scan", .Scan),
+]
+
+priv const CRITERIA: [(str, sigmaker.Criteria); 5] = [
+    ("entry", .Entry), ("min", .Minimal), ("min_size", .Minimal), ("minimal", .Minimal), ("full", .Full),
+]
+
+priv const MASK_MODES: [(str, sigmaker.MaskMode); 4] = [
+    ("ex", .Ex), ("compat", .Compat), ("aggressive", .Aggressive), ("none", .Off),
+]
+
+priv const STYLES: [(str, sigmaker.SigStyle); 6] = [
+    ("ida", .Ida), ("ida-short", .IdaShort), ("ida2", .IdaShort), ("ida_short", .IdaShort), ("code", .Code),
+    ("inline", .Inline),
+]
+
+/// Reads one JSON value and nothing after it.
+pub fn parse(line: [u8]) -> Value fails { sigmaker.Fail } {
+    let r = Reader { text: line }
+    let v = r.value()?
+    r.finish()?
+    v
+}
+
+/// Reads one job from JSON text.
+pub fn request(line: str) -> JobRequest fails { sigmaker.Fail } {
+    let r = Reader { text: line }
+    let job = r.request()?
+    r.finish()?
+    job
+}
+
+/// Reads one job from a parsed value.
+pub fn request_of(v: Value) -> JobRequest fails { sigmaker.Fail } {
+    job_of(v) catch { Loose { why } => fail sigmaker.Fail { why } }
+}
+
+/// Reads an array of jobs from a parsed value.
+pub fn requests_of(v: Value) -> Vec<JobRequest> fails { sigmaker.Fail } {
+    let .Array(items) = v else { fail sigmaker.Fail { why: mismatch(v, "a sequence").why } }
+    let jobs: Vec<JobRequest> = []
+    for item in items { jobs.push(request_of(item)?) }
+    jobs
+}
+
+/// The member called `key`, if this is an object that has one.
+pub fn Value.field(v: Value, key: str) -> Option<view Value> {
+    if v is .Object(members) {
+        for m in members {
+            if m.key == key { return .Some(m.value) }
+        }
+    }
+    .None
+}
+
+pub fn Value.as_text(v: Value) -> Option<view str> {
+    if v is .Text(s) { .Some(s) } else { .None }
+}
+
+/// An error whose position is still to be added, if it gets one.
+priv struct Loose { why: str }
+
+priv fn job_of(v: Value) -> JobRequest fails { Loose } {
+    let job = JobRequest {}
+    match v {
+        .Object(members) => {
+            for m in members { job.set(m.key, m.value)? }
+        },
+        .Array(items) => {
+            for i in 0..FIELDS.len() {
+                if i < items.len() { job.set(FIELDS[i], items[i])? } else { absent(i)? }
+            }
+            if items.len() > FIELDS.len() {
+                fail Loose { why: "invalid length ${items.len()}, expected fewer elements in array" }
+            }
+        },
+        _ => fail mismatch(v, "struct JobRequest"),
+    }
+    job
+}
+
+/// Refuses an array that ends before field `i`; only `size` has a default.
+priv fn absent(i: u64) fails { Loose } {
+    if FIELDS[i] != "size" {
+        fail Loose { why: "invalid length $i, expected struct JobRequest with ${FIELDS.len()} elements" }
+    }
+}
+
+/// Unknown names are ignored.
+priv fn JobRequest.set(mut job: JobRequest, name: str, v: Value) fails { Loose } {
+    match name {
+        "id" => job.id = id_of(v)?,
+        "op" => job.op = choice(v, OPS)?,
+        "target" => job.target = text_of(v)?,
+        "start" => job.start = text_of(v)?,
+        "end" => job.end = text_of(v)?,
+        "size" => job.size = size_of(v)?,
+        "pattern" => job.pattern = text_of(v)?,
+        "mask" => job.mask = text_of(v)?,
+        "criteria" => job.criteria = choice(v, CRITERIA)?,
+        "mask_mode" => job.mask_mode = choice(v, MASK_MODES)?,
+        "style" => job.style = choice(v, STYLES)?,
+        "min_bytes" => job.min_bytes = uint_of(v)?,
+        "max_bytes" => job.max_bytes = uint_of(v)?,
+        "max_entry_bytes" => job.max_entry_bytes = uint_of(v)?,
+        "max_scan_refs" => job.max_scan_refs = uint_of(v)?,
+        "max_func_bytes" => job.max_func_bytes = uint_of(v)?,
+        "no_xref" => job.no_xref = bool_of(v)?,
+        "xref_backward" => job.xref_backward = bool_of(v)?,
+        "xref_lea" => job.xref_lea = bool_of(v)?,
+        "check_unique" => job.check_unique = bool_of(v)?,
+        "no_trim" => job.no_trim = bool_of(v)?,
+        "limit" => job.limit = uint_of(v)?,
+        "count_only" => job.count_only = bool_of(v)?,
+        "resolve_xref" => job.resolve_xref = bool_of(v)?,
+        "offset" => job.offset = int_of(v)?,
+        _ => {},
+    }
+}
+
+priv fn text_of(v: Value) -> Option<str> fails { Loose } {
+    match v {
+        .Null => .None,
+        .Text(s) => .Some(s.clone()),
+        _ => fail mismatch(v, "a string"),
+    }
+}
+
+priv fn bool_of(v: Value) -> Option<bool> fails { Loose } {
+    match v {
+        .Null => .None,
+        .Bool(b) => .Some(b),
+        _ => fail mismatch(v, "a boolean"),
+    }
+}
+
+priv fn uint_of(v: Value) -> Option<u64> fails { Loose } {
+    match v {
+        .Null => .None,
+        .Uint(n) => .Some(n),
+        .Int(n) => fail Loose { why: "invalid value: integer `$n`, expected usize" },
+        _ => fail mismatch(v, "usize"),
+    }
+}
+
+priv fn int_of(v: Value) -> Option<i64> fails { Loose } {
+    match v {
+        .Null => .None,
+        .Int(n) => .Some(n),
+        .Uint(n) if n < 1 << 63 => .Some(n.to_i64()),
+        .Uint(n) => fail Loose { why: "invalid value: integer `$n`, expected i64" },
+        _ => fail mismatch(v, "i64"),
+    }
+}
+
+priv fn id_of(v: Value) -> Option<JobId> fails { Loose } {
+    match v {
+        .Null => .None,
+        .Uint(n) => .Some(.Number("$n")),
+        .Int(n) => .Some(.Number("$n")),
+        .Float(x) => .Some(.Number(float_text(x))),
+        .Text(s) => .Some(.Text(s.clone())),
+        _ => fail Loose { why: "data did not match any variant of untagged enum JobId" },
+    }
+}
+
+/// A size is a number, or a string holding a decimal or marked hex number.
+priv fn size_of(v: Value) -> Option<u64> fails { Loose } {
+    match v {
+        .Null => .None,
+        .Uint(n) => .Some(n),
+        .Text(s) => {
+            let digits = sigmaker.trim(s)
+            if sigmaker.hex_digits(digits) is .Some(hex) {
+                return .Some(sigmaker.parse_uint(hex, 16) catch {
+                    sigmaker.Fail { why } => fail Loose { why: "invalid hex integer '$s': $why" }
+                })
+            }
+            .Some(sigmaker.parse_uint(digits, 10) catch { sigmaker.Fail { why } => fail Loose { why } })
+        },
+        _ => fail Loose { why: "data did not match any variant of untagged enum NumOrStr" },
+    }
+}
+
+/// A choice is its name, or an object like `{"name": null}`.
+priv fn choice<T: std.Copy>(v: Value, names: [(str, T)]) -> Option<T> fails { Loose } {
+    match v {
+        .Null => .None,
+        .Text(name) => .Some(pick(name, names)?),
+        .Object(members) if members.len() == 1 => {
+            let picked = pick(members[0].key, names)?
+            expect_null(members[0].value)?
+            .Some(picked)
+        },
+        .Object(_) => fail Loose { why: "invalid value: map, expected map with a single key" },
+        _ => fail mismatch(v, "string or map"),
+    }
+}
+
+priv fn pick<T: std.Copy>(name: str, names: [(str, T)]) -> T fails { Loose } {
+    for entry in names {
+        if entry.0 == name { return entry.1 }
+    }
+    let known = std.text.join(["`${entry.0}`" for entry in names], ", ")
+    fail Loose { why: "unknown variant `$name`, expected one of $known" }
+}
+
+priv fn expect_null(v: Value) fails { Loose } {
+    if !(v is .Null) { fail mismatch(v, "unit") }
+}
+
+priv fn mismatch(v: Value, expected: str) -> Loose {
+    let found = match v {
+        .Null => "null",
+        .Bool(b) => "boolean `$b`",
+        .Uint(n) => "integer `$n`",
+        .Int(n) => "integer `$n`",
+        .Float(x) => "floating point `${float_text(x)}`",
+        .Text(s) => "string ${quoted(s)}",
+        .Array(_) => "sequence",
+        .Object(_) => "map",
+    }
+    Loose { why: "invalid type: $found, expected $expected" }
+}
+
+/// The shortest text for a finite number. Unlike std's it signs every exponent and has no `e-5`.
+priv fn float_text(x: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    if s.ends_with("e-5") {
+        let digits = s.replace("e-5", "").replace("-", "").replace(".", "")
+        return "${if x < 0.0 { "-" } else { "" }}0.0000$digits"
+    }
+    if s.contains("e") && !s.contains("e-") { s.replace("e", "e+") } else { s }
+}
+
+/// `s` as Rust's `{:?}` shows it.
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        match c {
+            '\0' => out.push("\\0"),
+            '\t' => out.push("\\t"),
+            '\n' => out.push("\\n"),
+            '\r' => out.push("\\r"),
+            '"' => out.push("\\\""),
+            '\\' => out.push("\\\\"),
+            _ if c >= ' ' && is_printable(c) => std.text.push_char(mut out, std.text.Char(c)),
+            _ => {
+                out.push("\\u{")
+                let digits = std.bytes.Bytes.new()
+                digits.push_hex(c.to_u64(), 1, .Lower)
+                out.push(digits.to_str() ?? "")
+                out.push("}")
+            },
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn is_printable(c: u32) -> bool {
+    let printable = true
+    let end: u32 = 0
+    let run: u32 = 0
+    let digits: [u8] = PRINTABLE_RUNS
+    for d in digits {
+        if d == '\n' { continue }
+        run = run * 46 + (d - '#').to_u32() % 46
+        if d - '#' < 46 {
+            end += run
+            if c < end { return printable }
+            printable = !printable
+            run = 0
+        }
+    }
+    printable
+}
+
+/// How deep arrays and objects may nest.
+priv const MAX_DEPTH: u64 = 127
+
+priv const EOF_VALUE: str = "EOF while parsing a value"
+priv const EOF_STRING: str = "EOF while parsing a string"
+priv const EOF_LIST: str = "EOF while parsing a list"
+priv const EOF_OBJECT: str = "EOF while parsing an object"
+priv const CONTROL_CHARACTER: str = "control character (\\u0000-\\u001F) found while parsing a string"
+
+@derive(Copy)
+priv struct Reader {
+    text: [u8]
+    at: u64 = 0
+    depth: u64 = 0
+}
+
+/// An error at the byte read last.
+priv fn Reader.here(r: Reader, why: str) -> sigmaker.Fail { r.error_at(why, r.at, 0) }
+
+/// An error at the byte that comes next.
+priv fn Reader.ahead(r: Reader, why: str) -> sigmaker.Fail {
+    r.error_at(why, std.num.min(r.at + 1, r.text.len()), 0)
+}
+
+/// An error `back` columns before the end of `text[..to]`.
+priv fn Reader.error_at(r: Reader, why: str, to: u64, back: u64) -> sigmaker.Fail {
+    let line: u64 = 1
+    let column: u64 = 0
+    for c in r.text[..to] {
+        column += 1
+        if c == '\n' {
+            line += 1
+            column = 0
+        }
+    }
+    sigmaker.Fail { why: "$why at line $line column ${column.saturating_sub(back)}" }
+}
+
+/// The next byte, 0 at the end.
+priv fn Reader.peek(r: Reader) -> u8 {
+    if r.at < r.text.len() { r.text[r.at] } else { 0 }
+}
+
+/// Reads the next byte, 0 at the end.
+priv fn Reader.next(mut r: Reader) -> u8 {
+    let c = r.peek()
+    if r.at < r.text.len() { r.at += 1 }
+    c
+}
+
+/// Reads the next byte if it is `c`.
+priv fn Reader.eat(mut r: Reader, c: u8) -> bool {
+    let same = r.at < r.text.len() && r.text[r.at] == c
+    if same { r.at += 1 }
+    same
+}
+
+priv fn Reader.skip_space(mut r: Reader) {
+    while r.peek() is ' ' | '\n' | '\t' | '\r' { r.at += 1 }
+}
+
+/// Skips white space and shows the byte after it, or fails with `eof` if there is none.
+priv fn Reader.token(mut r: Reader, eof: str) -> u8 fails { sigmaker.Fail } {
+    r.skip_space()
+    if r.at == r.text.len() { fail r.ahead(eof) }
+    r.text[r.at]
+}
+
+priv fn Reader.finish(mut r: Reader) fails { sigmaker.Fail } {
+    r.skip_space()
+    if r.at < r.text.len() { fail r.ahead("trailing characters") }
+}
+
+priv fn Reader.enter(mut r: Reader) fails { sigmaker.Fail } {
+    if r.depth == MAX_DEPTH { fail r.ahead("recursion limit exceeded") }
+    r.depth += 1
+    r.at += 1
+}
+
+priv fn Reader.leave(mut r: Reader) {
+    r.depth -= 1
+    r.at += 1
+}
+
+priv fn Reader.value(mut r: Reader) -> Value fails { sigmaker.Fail } {
+    match r.token(EOF_VALUE)? {
+        '[' => {
+            r.enter()?
+            let items: Vec<Value> = []
+            while r.next_item(items.is_empty())? { items.push(r.value()?) }
+            r.leave()
+            .Array(items)
+        },
+        '{' => {
+            r.enter()?
+            let members: Vec<Member> = []
+            while r.next_key(members.is_empty())? is .Some(key) {
+                r.colon()?
+                members.push(Member { key, value: r.value()? })
+            }
+            r.leave()
+            .Object(sorted(move members))
+        },
+        _ => r.scalar()?,
+    }
+}
+
+/// Orders members by key. Of several with the same key the last one stays.
+priv fn sorted(move members: Vec<Member>) -> Vec<Member> {
+    members.sort_by { a, b => a.key.cmp(b.key) }
+    let kept: Vec<Member> = []
+    for m in move members {
+        if !kept.is_empty() && kept[kept.len() - 1].key == m.key { kept[kept.len() - 1] = m } else { kept.push(m) }
+    }
+    kept
+}
+
+/// Reads a value, but stops in front of an array or object and returns it empty.
+priv fn Reader.scalar(mut r: Reader) -> Value fails { sigmaker.Fail } {
+    match r.token(EOF_VALUE)? {
+        '[' => .Array([]),
+        '{' => .Object([]),
+        '"' => .Text(r.string()?),
+        c if c == '-' || is_digit(c) => r.number()?,
+        c => {
+            r.word(c)?
+            match c {
+                't' => .Bool(true),
+                'f' => .Bool(false),
+                _ => .Null,
+            }
+        },
+    }
+}
+
+/// Reads `null`, `true` or `false`, whose first letter is `first`.
+priv fn Reader.word(mut r: Reader, first: u8) fails { sigmaker.Fail } {
+    let word = match first {
+        'n' => "null",
+        't' => "true",
+        'f' => "false",
+        _ => fail r.ahead("expected value"),
+    }
+    let letters: [u8] = word
+    for c in letters {
+        if r.at == r.text.len() { fail r.here(EOF_VALUE) }
+        if r.next() != c { fail r.here("expected ident") }
+    }
+}
+
+/// Whether an array goes on, leaving its `]` unread.
+priv fn Reader.next_item(mut r: Reader, first: bool) -> bool fails { sigmaker.Fail } {
+    let c = r.token(EOF_LIST)?
+    if c == ']' { return false }
+    if first { return true }
+    if c != ',' { fail r.ahead("expected `,` or `]`") }
+    r.at += 1
+    if r.token(EOF_VALUE)? == ']' { fail r.ahead("trailing comma") }
+    true
+}
+
+/// The next key of an object, leaving its `}` unread.
+priv fn Reader.next_key(mut r: Reader, first: bool) -> Option<str> fails { sigmaker.Fail } {
+    let c = r.token(EOF_OBJECT)?
+    if c == '}' { return .None }
+    if !first {
+        if c != ',' { fail r.ahead("expected `,` or `}`") }
+        r.at += 1
+        c = r.token(EOF_VALUE)?
+        if c == '}' { fail r.ahead("trailing comma") }
+    }
+    if c != '"' { fail r.ahead("key must be a string") }
+    .Some(r.string()?)
+}
+
+priv fn Reader.colon(mut r: Reader) fails { sigmaker.Fail } {
+    if r.token(EOF_OBJECT)? != ':' { fail r.ahead("expected `:`") }
+    r.at += 1
+}
+
+/// Skips to the quote, backslash or control character that ends a run of plain characters.
+priv fn Reader.skip_plain(mut r: Reader) -> u8 fails { sigmaker.Fail } {
+    while r.at < r.text.len() {
+        let c = r.text[r.at]
+        if c == '"' || c == '\\' || c < ' ' { return c }
+        r.at += 1
+    }
+    fail r.here(EOF_STRING)
+}
+
+priv fn Reader.string(mut r: Reader) -> str fails { sigmaker.Fail } {
+    r.at += 1
+    let out = std.bytes.Bytes.new()
+    loop {
+        let from = r.at
+        let c = r.skip_plain()?
+        out.push_bytes(r.text[from..r.at])
+        r.at += 1
+        if c == '"' { break }
+        if c != '\\' { fail r.here(CONTROL_CHARACTER) }
+        c = r.escape()?
+        if c == 'u' { r.code_point(mut out)? } else { out.push_byte(c) }
+    }
+    std.text.from_utf8_slice(out) catch {
+        std.Malformed { at } => {
+            let valid = std.bytes.utf8_safe_prefix_len(out, at)
+            fail r.error_at("invalid unicode code point", r.at, out.len() - valid)
+        }
+    }
+}
+
+/// The byte an escape stands for, or `u` when four hex digits follow.
+priv fn Reader.escape(mut r: Reader) -> u8 fails { sigmaker.Fail } {
+    if r.at == r.text.len() { fail r.here(EOF_STRING) }
+    let c = r.next()
+    match c {
+        '"' | '\\' | '/' | 'u' => c,
+        'b' => 0x08,
+        'f' => 0x0C,
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        _ => fail r.here("invalid escape"),
+    }
+}
+
+priv fn Reader.hex4(mut r: Reader) -> u32 fails { sigmaker.Fail } {
+    if r.text.len() - r.at < 4 {
+        r.at = r.text.len()
+        fail r.here(EOF_STRING)
+    }
+    let digits = r.text[r.at..r.at + 4]
+    r.at += 4
+    let n: u64 = 0
+    for c in digits {
+        let d = sigmaker.digit(c)
+        if d > 15 { fail r.here("invalid escape") }
+        n = n * 16 + d
+    }
+    n.to_u32()
+}
+
+/// Reads the digits after `\u`, and the escape after them if they are half of a surrogate pair.
+priv fn Reader.code_point(mut r: Reader, mut out: std.bytes.Bytes) fails { sigmaker.Fail } {
+    let c = r.hex4()?
+    if c >= 0xDC00 && c <= 0xDFFF { fail r.here("lone leading surrogate in hex escape") }
+    if c >= 0xD800 && c <= 0xDBFF {
+        for expected in b"\\u" {
+            if r.at == r.text.len() { fail r.here(EOF_STRING) }
+            if r.next() != expected { fail r.here("unexpected end of hex escape") }
+        }
+        let low = r.hex4()?
+        if low < 0xDC00 || low > 0xDFFF { fail r.here("lone leading surrogate in hex escape") }
+        c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00)
+    }
+    let s = ""
+    std.text.push_char(mut s, std.text.Char(c))
+    out.push_str(s)
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn Reader.skip_digits(mut r: Reader) -> bool {
+    let from = r.at
+    while is_digit(r.peek()) { r.at += 1 }
+    r.at > from
+}
+
+/// Skips a number. `eof` is the error for text that ends within one.
+priv fn Reader.skip_number(mut r: Reader, eof: str) fails { sigmaker.Fail } {
+    let invalid = "invalid number"
+    r.eat('-')
+    if r.at == r.text.len() { fail r.here(eof) }
+    match r.next() {
+        '0' => if is_digit(r.peek()) { fail r.ahead(invalid) },
+        c if is_digit(c) => { let _ = r.skip_digits() },
+        _ => fail r.here(invalid),
+    }
+    if r.eat('.') && !r.skip_digits() {
+        fail r.ahead(if r.at == r.text.len() { eof } else { invalid })
+    }
+    if r.eat('e') || r.eat('E') {
+        let _ = r.eat('+') || r.eat('-')
+        if r.at == r.text.len() { fail r.here(eof) }
+        if !is_digit(r.next()) { fail r.here(invalid) }
+        let _ = r.skip_digits()
+    }
+}
+
+/// Reads a number. Floats come out like serde_json's fast path, which doesn't always round correctly.
+priv fn Reader.number(mut r: Reader) -> Value fails { sigmaker.Fail } {
+    let from = r.at
+    r.skip_number(EOF_VALUE)?
+    let end = r.at
+    r.at = from
+    let negative = r.eat('-')
+    let significand: u64 = 0
+    let exponent: i64 = 0
+    while is_digit(r.peek()) {
+        let d = sigmaker.digit(r.next())
+        if exponent == 0 && significand <= (std.u64.MAX - d) / 10 {
+            significand = significand * 10 + d
+        } else {
+            exponent += 1
+        }
+    }
+    if r.at == end && exponent == 0 {
+        if !negative { return .Uint(significand) }
+        if significand == 0 || significand > 1u64 << 63 { return .Float(-significand.to_f64()) }
+        return .Int(0i64.wrapping_sub(significand.to_i64()))
+    }
+    if r.eat('.') {
+        let full = false
+        while is_digit(r.peek()) {
+            let d = sigmaker.digit(r.next())
+            full = full || significand > (std.u64.MAX - d) / 10
+            if !full {
+                significand = significand * 10 + d
+                exponent -= 1
+            }
+        }
+    }
+    if r.eat('e') || r.eat('E') {
+        let sign: i64 = if r.eat('-') { -1 } else { 1 }
+        r.eat('+')
+        let written: i64 = 0
+        while is_digit(r.peek()) {
+            written = written * 10 + sigmaker.digit(r.next()).to_i64()
+            if written > std.i32.MAX.to_i64() {
+                if significand != 0 && sign > 0 { fail r.here("number out of range") }
+                significand = 0
+                written = 0
+            }
+        }
+        exponent += sign * written
+    }
+    let x = significand.to_f64()
+    while exponent < -308 && x > 0.0 {
+        x /= 1e308
+        exponent += 308
+    }
+    if x > 0.0 {
+        if exponent > 308 { fail r.here("number out of range") }
+        x = if exponent < 0 { x / pow10(-exponent) } else { x * pow10(exponent) }
+        if x.is_infinite() { fail r.here("number out of range") }
+    }
+    .Float(if negative { -x } else { x })
+}
+
+priv fn pow10(n: i64) -> f64 { std.num.parse_f64("1e$n") ?? 0.0 }
+
+/// Skips a value of any depth. Numbers may be out of range and surrogates unpaired.
+priv fn Reader.skip(mut r: Reader) fails { sigmaker.Fail } {
+    let open: Vec<u8> = []
+    loop {
+        let c = r.token(EOF_VALUE)?
+        let first = c == '[' || c == '{'
+        if first {
+            r.at += 1
+            open.push(c)
+        } else if c == '"' {
+            r.skip_string()?
+        } else if c == '-' || is_digit(c) {
+            r.skip_number("invalid number")?
+        } else {
+            r.word(c)?
+        }
+        // Closes what ends here, up to the next item.
+        loop {
+            if open.is_empty() { return }
+            let in_list = open[open.len() - 1] == '['
+            c = r.token(if in_list { EOF_LIST } else { EOF_OBJECT })?
+            if c == (if in_list { ']' } else { '}' }) {
+                r.at += 1
+                open.pop() ?? 0
+                first = false
+                continue
+            }
+            if !first {
+                if c != ',' { fail r.ahead(if in_list { "expected `,` or `]`" } else { "expected `,` or `}`" }) }
+                r.at += 1
+            }
+            break
+        }
+        if open[open.len() - 1] == '{' {
+            if r.token(EOF_OBJECT)? != '"' { fail r.ahead("key must be a string") }
+            r.skip_string()?
+            r.colon()?
+        }
+    }
+}
+
+priv fn Reader.skip_string(mut r: Reader) fails { sigmaker.Fail } {
+    r.at += 1
+    loop {
+        let c = r.skip_plain()?
+        if c < ' ' { fail r.here(CONTROL_CHARACTER) }
+        r.at += 1
+        if c == '"' { return }
+        if r.escape()? == 'u' { let _ = r.hex4()? }
+    }
+}
+
+priv fn Reader.request(mut r: Reader) -> JobRequest fails { sigmaker.Fail } {
+    let v = r.scalar()?
+    let is_list = v is .Array(_)
+    if !is_list && !(v is .Object(_)) { fail r.here(mismatch(v, "struct JobRequest").why) }
+    r.enter()?
+    let job = JobRequest {}
+    try { if is_list { r.items(mut job)? } else { r.members(mut job)? } } catch {
+        Loose { why } => {
+            // The position is taken after a look for the closing bracket, found or not.
+            r.close(is_list) catch { sigmaker.Fail { .. } => fail r.here(why) }
+            fail r.here(why)
+        },
+        _ => ?,
+    }
+    r.close(is_list)?
+    job
+}
+
+priv fn Reader.close(mut r: Reader, is_list: bool) fails { sigmaker.Fail } {
+    let c = r.token(if is_list { EOF_LIST } else { EOF_OBJECT })?
+    if c == (if is_list { ']' } else { '}' }) {
+        r.leave()
+        return
+    }
+    if c == ',' && is_list {
+        r.at += 1
+        r.skip_space()
+        if r.peek() == ']' { fail r.ahead("trailing comma") }
+    }
+    fail r.ahead("trailing characters")
+}
+
+priv fn Reader.items(mut r: Reader, mut job: JobRequest) fails { sigmaker.Fail, Loose } {
+    for i in 0..FIELDS.len() {
+        if r.next_item(i == 0)? { r.field(mut job, FIELDS[i])? } else { absent(i)? }
+    }
+}
+
+priv fn Reader.members(mut r: Reader, mut job: JobRequest) fails { sigmaker.Fail, Loose } {
+    let seen: u64 = 0
+    let first = true
+    while r.next_key(first)? is .Some(name) {
+        first = false
+        let field = std.slice.find_index(FIELDS, { known => known == name })
+        if field is .Some(i) {
+            if seen >> i & 1 == 1 { fail Loose { why: "duplicate field `$name`" } }
+            seen |= 1 << i
+        }
+        r.colon()?
+        if field is .None { r.skip()? } else { r.field(mut job, name)? }
+    }
+}
+
+priv fn Reader.field(mut r: Reader, mut job: JobRequest, name: str) fails { sigmaker.Fail, Loose } {
+    match name {
+        "id" | "size" => job.set(name, r.value()?)?,
+        "op" => job.op = r.choice(OPS)?,
+        "criteria" => job.criteria = r.choice(CRITERIA)?,
+        "mask_mode" => job.mask_mode = r.choice(MASK_MODES)?,
+        "style" => job.style = r.choice(STYLES)?,
+        _ => {
+            let v = r.scalar()?
+            job.set(name, v) catch { Loose { why } => fail r.here(why) }
+        },
+    }
+}
+
+priv fn Reader.choice<T: std.Copy>(mut r: Reader, names: [(str, T)]) -> Option<T> fails { sigmaker.Fail } {
+    let c = r.token(EOF_VALUE)?
+    if c == 'n' {
+        r.word(c)?
+        return .None
+    }
+    let in_object = c == '{'
+    if in_object {
+        r.enter()?
+        c = r.token(EOF_OBJECT)?
+        if c != '"' && c != '}' { fail r.ahead("key must be a string") }
+    }
+    if c != '"' { fail r.ahead("expected value") }
+    let name = r.string()?
+    let picked = pick(name, names) catch { Loose { why } => fail r.here(why) }
+    if in_object {
+        r.colon()?
+        let content = r.scalar()?
+        expect_null(content) catch { Loose { why } => fail r.here(why) }
+        r.skip_space()
+        if r.at == r.text.len() { fail r.here(EOF_OBJECT) }
+        if r.peek() != '}' { fail r.here("expected value") }
+        r.leave()
+    }
+    .Some(picked)
+}
+
+/// Builds JSON text in `out`, one call per token; commas, colons and layout come by themselves.
+pub struct Writer {
+    pub out: std.bytes.Bytes
+    priv pretty: bool
+    priv depth: u64 = 0
+    /// Nothing has been written since the last opening bracket.
+    priv first: bool = true
+    priv after_key: bool = false
+}
+
+pub fn Writer.new(pretty: bool) -> Writer { Writer { out: std.bytes.Bytes.new(), pretty } }
+
+pub fn Writer.begin_object(mut w: Writer) { w.open('{') }
+
+pub fn Writer.end_object(mut w: Writer) { w.close('}') }
+
+pub fn Writer.begin_array(mut w: Writer) { w.open('[') }
+
+pub fn Writer.end_array(mut w: Writer) { w.close(']') }
+
+pub fn Writer.key(mut w: Writer, name: str) {
+    w.text(name)
+    w.out.push_str(if w.pretty { ": " } else { ":" })
+    w.after_key = true
+}
+
+pub fn Writer.text(mut w: Writer, s: str) {
+    w.separate()
+    std.json.push_str_with(mut w.out, s, std.json.PutStrOptions {})
+}
+
+/// Writes `n` as a string like `"0x1F"`.
+pub fn Writer.hex(mut w: Writer, n: u64) {
+    w.separate()
+    w.out.push_str("\"0x")
+    w.out.push_hex(n, 1, .Upper)
+    w.out.push_byte('"')
+}
+
+pub fn Writer.uint(mut w: Writer, n: u64) {
+    w.separate()
+    w.out.push_u64(n)
+}
+
+/// Writes `null` for NaN and infinities.
+pub fn Writer.float(mut w: Writer, x: f64) {
+    w.literal(if x.is_finite() { float_text(x) } else { "null" })
+}
+
+pub fn Writer.bool(mut w: Writer, b: bool) { w.literal(if b { "true" } else { "false" }) }
+
+pub fn Writer.null(mut w: Writer) { w.literal("null") }
+
+pub fn Writer.id(mut w: Writer, id: JobId) {
+    match id {
+        .Number(digits) => w.literal(digits),
+        .Text(s) => w.text(s),
+    }
+}
+
+pub fn Writer.value(mut w: Writer, v: Value) {
+    match v {
+        .Null => w.null(),
+        .Bool(b) => w.bool(b),
+        .Uint(n) => w.uint(n),
+        .Int(n) => w.literal("$n"),
+        .Float(x) => w.float(x),
+        .Text(s) => w.text(s),
+        .Array(items) => {
+            w.begin_array()
+            for item in items { w.value(item) }
+            w.end_array()
+        },
+        .Object(members) => {
+            w.begin_object()
+            for m in members {
+                w.key(m.key)
+                w.value(m.value)
+            }
+            w.end_object()
+        },
+    }
+}
+
+priv fn Writer.literal(mut w: Writer, s: str) {
+    w.separate()
+    w.out.push_str(s)
+}
+
+priv fn Writer.open(mut w: Writer, bracket: u8) {
+    w.separate()
+    w.out.push_byte(bracket)
+    w.depth += 1
+    w.first = true
+}
+
+priv fn Writer.close(mut w: Writer, bracket: u8) {
+    w.depth -= 1
+    if !w.first { w.new_line() }
+    w.out.push_byte(bracket)
+    w.first = false
+}
+
+/// Puts what belongs between the last token and the next value or key.
+priv fn Writer.separate(mut w: Writer) {
+    if w.after_key {
+        w.after_key = false
+    } else if w.depth > 0 {
+        if !w.first { w.out.push_byte(',') }
+        w.new_line()
+    }
+    w.first = false
+}
+
+priv fn Writer.new_line(mut w: Writer) {
+    if w.pretty {
+        w.out.push_byte('\n')
+        for _ in 0..w.depth { w.out.push_str("  ") }
+    }
+}
+
+/// Lengths of the runs of characters that Rust's `{:?}` shows as they are and as `\u{..}`, in turn. A length is a
+/// base 46 number whose digits start at `#`; every digit but the last is 46 higher.
+priv const PRINTABLE_RUNS: str = r#"
+SFE/$]MS7+%)'*$$$7$UK*T?$I%R'%&R#$$$%$%$,>')4-.$$R#83$S,+$)%%$'C%$$A@RN.$1N,*&;'$,$&$*2$<($$.(C3MR.R,$$$'+'$&*-%
+@$%$+%%%9$*$$&'&$$%)%%%$$0%$&';($$)'%%9$*$%$%$%'&;'$$*-%&$$/$$,$&$9$*$%$(&'+$$%&$2%'/*$+%$+%%%9$*$%$(&$%$)%%%2%$
+&'5.$$)&&$'&%$$$%&%&&&/($$%&&$&&$88)&$+$&$:$3&$&'6&$%%%'-*-$.$&$:$-$(&%%$$%:&$%'-$&1.$&$L%$$%(&$&$%'&$-'=%%$5&;$
+,$$%*,%)**-%&/R%$%.++0H%$$$($;$$$-$%,$%($$,-%'C;%>$$$$$1$G5$($%(R&+$)$0HP'$)$%%%<%'&3'0$%%)$2$K$$($%T(%V%$'%*$$$
+'%L$'%D$'%*$$$'%2$R.$'%R8(@&=)RK%)%^M$?&RN*506&%,510$&2R)%$*+$%.,&-)-).(-)RN*(%E$$(R;-B''%&'%$)*$&M%(.O'=).&R.%%
+&R-$$,$$%+)0-)-)1RKR%-'&+$@,/%C'%)R-$$%&$$0R%+%(2&R3(N%..$0$*'$)$&%$(U+R5W%%)%I%)%+$$$$$$$B%R*$2$1%)$6%&$,4;+R$4
+%%>$0&ER3T%'_99.8x5%Y,&%(P$$($%R-*%2:,*$*$*$*$*$*$*$*DS%E=$RN/UA=3$L)3$RK'S,(N$R($M$RK,R%$^wH&R,,X=7R$'$-C%RE%)+
+UH74$&$'$<%('-)R-+R9-/;0$I+<.$/A)R%$%'%%%$0$.'*$<$L)%%%.&$+$$%-%C$R($$&%%(%$$$;4%+.)%)%),*$*$R1'S<$%$'&-)V]K/:'R
+&T~EXO%S1I*/(($$;$($$$%$%$_)C33-9F$6$''($SN'T6&A&)%)%)%&&*$*0%%/$=$6$%$2%1ESB(&'P&RM$0&$R$PSJ@&R&3>'G,A(I-A$H'1M
+T7%-)G'G'K+R)./$2$*$%$.$2$*$%&R)/WF,9-+;)$M$,R:)%$$O$%&$%:$R=+,R%6$%(D&>(>IR-'7%R$2'$&$@-,*,*R5CH)/,R+&@%>(=*'/*
+RER>R,R(0R(*M/-)I+;+%U;B$M&$%%3)+,JK+9.,95''I?7:,$$R+2*'A$%%$/R&'%%%$'1<*-,G($,5+F$&.R),$$+'%$3$7.5$?&%')$%R4*$$
+$'$2$.)R$$&0-+%$+%%%9$*$%$(&$$$$'%%%%&$/*?-$$%$$I$$$%2$$%&$$&$%JR-+%&$$8$$$&AR%$%)$$%$$%$%'+-T?R$$%)'%$%>GR(+%$$
+%'.-)06N$$$%+%)-)7?>&$$%'$,:U$R$,$%$S+RH/+%$%+$%$;$($%)'$&,-R;+%M+'$'>$-K)%'+,$)%&R#0$%,0R>*-RL$&$$$RME1-),$I1$$
+)-@&C<$*$%$R@*$%$I8$,-))$%$H'%$$$$*-)O'-V36%',2$G+%&:RK$2R'0e&S-S6$(.U/R\1S*0h14)<RyJ(]BT[DA/&&-vC]4*B$-'RF$-)A*
+$-R%*2--$*$8(6Z5R/U1RP(<%<OR@(R-.0R5'1(,Tg9LCS(S:UV*'$*$%$W22$@&%$1'+Y?RU+S2(0&,*-%$%$Rx=V:&Z9):24S&S;R1V3-J%R1(
+&9%*A'R28R7&$SA7/7/RL,<SNRJ$R<$%%$%%%'$/$$$*$R6$'%+$*$?$'$($$&*$X5%W3%]-R,'R'+$1$*iGB))VBR3T+P-*%-'%WOA5O'-($['?
+'-UAA%.'$U+B$&$%$*%(,%UK*$'$%$2$U0%,R%R9*$'-'%b&R9RAR2U-'$>$%$$%$$-$'$$$$)$'$$$$$$&$%$$%$$$$$$$$$$%$$%'$*$'$'$$$
+-$4(&$($4R)%VKO'S+/2%2$2$H-TGR-@0O',*%1)T3f6&4&0&UE)/'$2/'R-+-)K+A%/'%1,JX9+1%0&.&R.$$'3%/'-*T,$S.g4eYCCST/%Sr;%
+Ti82^;RX?\GqES`4(UQ=
+"#

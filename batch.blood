@@ -1,0 +1,307 @@
+/// Jobs: reading them from arguments and files, and answering them in parallel.
+namespace sigmaker
+
+pub struct JobResult {
+    pub index: u64
+    pub id: Option<json.JobId>
+    pub op: Op
+    pub style: SigStyle
+    pub body: Body
+}
+
+pub enum Body {
+    Failed { input: Option<str>, why: str }
+    Sig(Generated)
+    Scan(Scanned)
+}
+
+pub struct Scanned {
+    pub sig: Sig
+    pub count: u64
+    pub truncated: bool
+    /// `.None` when only the count was asked for.
+    pub matches: Option<Vec<ScanMatch>>
+}
+
+pub struct ScanMatch {
+    pub va: u64
+    pub file_offset: u64
+    /// Index in the binary's sections.
+    pub section: u64
+    /// `va` moved by the requested offset, if there was one.
+    pub adjusted: Option<u64>
+    /// Entry of the function around the adjusted address.
+    pub func: Option<u64>
+    pub resolved: Option<u64>
+}
+
+/// What a job came to in the first phase.
+enum Step {
+    Done(Body)
+    /// Waits for the shared pass over the code. `func` and `note` are set for functions that fell back.
+    Xref { target: u64, func: Option<Chunk>, note: Option<str>, opts: XrefOptions }
+}
+
+/// Answers jobs in two phases: everything that can be answered directly runs concurrently, then
+/// all xref lookups (`xref` jobs and `func` fallbacks) share one pass over the code.
+pub fn Session.run(q: Session, jobs: Vec<json.JobRequest>, d: JobDefaults) -> Vec<JobResult> needs { std.tasks.Tasks } {
+    let steps = std.tasks.par_map_dynamic(jobs.view_of(), 1) { job => q.step(job, d) }
+    let waiting: Vec<u64> = []
+    let targets: Vec<u64> = []
+    let widest: XrefKind = .Call
+    for i in 0..steps.len() {
+        if steps[i] is .Xref { opts, .. } {
+            waiting.push(i)
+            targets.push(steps[i].lookup())
+            widest = std.num.max(widest, opts.max_kind)
+        }
+    }
+    let answers: Vec<Body> = []
+    if !waiting.is_empty() {
+        let refs = RawXrefs.find(q.bin, targets, widest)
+        answers = std.tasks.par_map_dynamic(waiting, 1) { i => q.finish(steps[i], refs, jobs[i], d) }
+        answers.reverse()
+    }
+    let out: Vec<JobResult> = Vec.with_capacity(jobs.len())
+    for step in move steps {
+        let job = jobs[out.len()]
+        let body = match move step {
+            .Done(body) => body,
+            .Xref { .. } => answers.pop() ?? Body.Failed { input: .None, why: "" },
+        }
+        out.push(JobResult { index: out.len(), id: job.id.clone(), op: job.op ?? d.op, style: job.style ?? d.style, body })
+    }
+    out
+}
+
+/// The address whose references can lead to the target.
+priv fn Step.lookup(s: Step) -> u64 {
+    match s {
+        .Xref { func: .Some(f), note: .Some(_), .. } => f.start,
+        .Xref { target, .. } => target,
+        .Done(_) => 0,
+    }
+}
+
+priv fn Session.finish(q: Session, step: Step, refs: RawXrefs, job: json.JobRequest, d: JobDefaults) -> Body needs { std.tasks.Tasks } {
+    let .Xref { target, func, note, opts } = step else { return .Failed { input: .None, why: "" } }
+    let at = step.lookup()
+    let g = q.xref(at, refs.to(at), opts) catch { Fail { why } => return .Failed { input: .Some("0x${hex(at)}"), why: why.clone() } }
+    g.target = target
+    g.func = func
+    if note is .Some(_) {
+        g.kind = .FunctionXref
+        g.criteria = .Some(job.criteria ?? d.criteria)
+        g.note = note.clone()
+    }
+    .Sig(move g)
+}
+
+priv fn Session.step(q: Session, job: json.JobRequest, d: JobDefaults) -> Step needs { std.tasks.Tasks } {
+    // What an error message refers to.
+    let input: Option<str> = .None
+    try { q.answer(job, d, mut input)? } catch { Fail { why } => .Done(.Failed { input, why: why.clone() }) }
+}
+
+priv fn Session.answer(q: Session, job: json.JobRequest, d: JobDefaults, mut input: Option<str>) -> Step
+    needs { std.tasks.Tasks } fails { Fail }
+{
+    let op = job.op ?? d.op
+    let min_bytes = job.min_bytes ?? d.min_bytes
+    let mask_mode = job.mask_mode ?? d.mask_mode
+    let opts = XrefOptions {
+        max_kind: if job.xref_lea ?? d.xref_lea { .Lea } else { .Cond },
+        max_refs: job.max_scan_refs ?? d.max_scan_refs,
+        backward: job.xref_backward ?? d.xref_backward,
+        min_bytes, mask_mode,
+    }
+    if op is .Scan { return .Done(.Scan(q.scan(job, d, mut input)?)) }
+    if op is .Range {
+        let (from, to) = q.range_of(job, d.addr_mode, mut input)?
+        return .Done(.Sig(q.range(from, to, RangeOptions {
+            min_bytes, mask_mode, trim: !(job.no_trim ?? d.no_trim), check_unique: job.check_unique ?? d.check_unique,
+        })?))
+    }
+
+    let .Some(raw) = job.target else { fail Fail { why: "missing 'target'" } }
+    input = .Some(raw.clone())
+    match op {
+        .Func => {
+            // With an explicit size, a colon can only belong to the address.
+            let (text, size) = if job.size is .Some(_) { (raw.clone(), job.size) } else { split_size(raw) }
+            let va = q.bin.resolve(text, d.addr_mode)?
+            let func = FuncOptions {
+                criteria: job.criteria ?? d.criteria,
+                max_entry_bytes: job.max_entry_bytes ?? d.max_entry_bytes,
+                min_bytes,
+                max_func_bytes: job.max_func_bytes ?? d.max_func_bytes,
+                mask_mode,
+            }
+            match move q.direct(va, size, func)? {
+                .Found(g) => .Done(.Sig(g)),
+                .NeedsXref { func, reason } => {
+                    if job.no_xref ?? d.no_xref { fail Fail { why: "$reason (xref fallback disabled by --no-xref)" } }
+                    .Xref { target: va, func: .Some(func), note: .Some(reason), opts }
+                },
+            }
+        },
+        .Addr => .Done(.Sig(q.address(q.bin.resolve(raw, d.addr_mode)?, min_bytes, job.max_bytes ?? d.max_bytes, mask_mode)?)),
+        _ => {
+            let va = q.bin.resolve(raw, d.addr_mode)?
+            // Nothing calls or jumps to data, so for data every RIP-relative operand counts.
+            let is_code = if q.bin.section_at(va) is .Some(i) { q.bin.sections[i].executable } else { false }
+            .Xref { target: va, func: q.funcs.at(va), note: .None, opts: XrefOptions { max_kind: if is_code { opts.max_kind } else { .Mem }, ..opts } }
+        },
+    }
+}
+
+priv fn Session.scan(q: Session, job: json.JobRequest, d: JobDefaults, mut input: Option<str>) -> Scanned
+    needs { std.tasks.Tasks } fails { Fail }
+{
+    let .Some(raw) = job.pattern else { fail Fail { why: "missing 'pattern'" } }
+    input = .Some(raw.clone())
+    let sig = if job.mask is .Some(mask) { Sig.parse("code:$raw|$mask")? } else { Sig.parse(raw)? }
+    let count_only = job.count_only ?? d.count_only
+    let resolve = job.resolve_xref ?? d.resolve_xref
+    let offset = job.offset ?? d.offset
+    let found = q.engine.scan(sig.pattern(), job.limit ?? d.limit, !count_only)
+    let matches: Vec<ScanMatch> = []
+    for h in found.hits {
+        let r = q.engine.regions[h.index]
+        let va = r.va.wrapping_add(h.offset)
+        let at = va.wrapping_add(offset.to_u64())
+        matches.push(ScanMatch {
+            va,
+            file_offset: r.file_offset + h.offset,
+            section: r.section,
+            adjusted: if offset != 0 { .Some(at) } else { .None },
+            func: q.funcs.at(at).map { move f => f.start },
+            resolved: if resolve { insn_target(q.bin, at) } else { .None },
+        })
+    }
+    Scanned { sig, count: found.count, truncated: found.truncated, matches: if count_only { .None } else { .Some(matches) } }
+}
+
+/// Splits a trailing `:0x40` size off a target.
+pub fn split_size(s: str) -> (str, Option<u64>) {
+    let whole: (str, Option<u64>) = (trim(s).to_owned(), .None)
+    let colon = s.rfind(":") catch { NotFound => return whole }
+    let left: view str = s[..colon]
+    if left.is_empty() || left.ends_with(":") { return whole }
+    // In `rva:0x10` or `rva:0x10-rva:0x20` the last colon belongs to an address, not a size.
+    let dash = left.rfind("-") ?? std.u64.MAX
+    if binary.split_addr_prefix(trim(s[dash.wrapping_add(1)..])) is .Some(p) && !p.rest.contains(":") { return whole }
+    let size = cli.parse_size(s[colon + 1..]) catch { Fail { .. } => return whole }
+    (trim(left).to_owned(), .Some(size))
+}
+
+/// Start and end of a `range` job. Also widens `input` to the whole range once both are known.
+priv fn Session.range_of(q: Session, job: json.JobRequest, mode: AddrMode, mut input: Option<str>) -> (u64, u64) fails { Fail } {
+    input = if job.target is .Some(_) { job.target.clone() } else { job.start.clone() }
+    if job.start is .Some(start) {
+        let from = q.bin.resolve(start, mode)?
+        if job.end is .Some(end) {
+            let to = q.bin.resolve(end, mode)?
+            input = .Some("$start-$end")
+            return (from, to)
+        }
+        let .Some(n) = job.size else { fail Fail { why: "range job with 'start' requires either 'end' or 'size'" } }
+        input = .Some("$start:0x${hex(n)}")
+        return (from, from.saturating_add(n))
+    }
+    let .Some(raw) = job.target else { fail Fail { why: "missing 'target' or 'start' in range job" } }
+    let (text, suffix) = split_size(raw)
+    let size = if job.size is .Some(_) { job.size } else { suffix }
+    if size is .Some(n) {
+        let from = q.bin.resolve(text, mode)?
+        return (from, from.saturating_add(n))
+    }
+    if job.end is .Some(end) {
+        let from = q.bin.resolve(raw, mode)?
+        let to = q.bin.resolve(end, mode)?
+        input = .Some("$raw-$end")
+        return (from, to)
+    }
+    let .Some(cut) = (try raw.split_once("-")).ok() else {
+        fail Fail { why: "invalid range '$raw' (expected 'start-end' or 'start:len')" }
+    }
+    (q.bin.resolve(cut.before, mode)?, q.bin.resolve(cut.after, mode)?)
+}
+
+/// `[name=]target` or `[name=]pattern`.
+priv fn parse_spec(raw: str, op: Op) -> json.JobRequest fails { Fail } {
+    let rest: view str = trim(raw)
+    let id: Option<json.JobId> = .None
+    if (try rest.find("=")).ok() is .Some(eq) {
+        let label: view str = trim(rest[..eq])
+        if !label.is_empty() { id = .Some(.Text(label.to_owned())) }
+        rest = trim(rest[eq + 1..])
+    }
+    if rest.is_empty() { fail Fail { why: "empty specification in '$raw'" } }
+    let spec: Option<str> = .Some(rest.to_owned())
+    if op is .Scan { json.JobRequest { id, op: .Some(op), pattern: spec } } else { json.JobRequest { id, op: .Some(op), target: spec } }
+}
+
+/// One job per line: JSON objects, or specs unless `strict`. Skips blank lines and `#` comments.
+priv fn parse_lines(text: str, op: Op, strict: bool) -> Vec<json.JobRequest> fails { Fail } {
+    let jobs: Vec<json.JobRequest> = []
+    let number: u64 = 0
+    for raw in text.split("\n") {
+        number += 1
+        let line = trim(raw).to_owned()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let job = if line.starts_with("{") {
+            json.request(line) catch { Fail { why } => fail Fail { why: "invalid JSON on line $number: $why" } }
+        } else if strict {
+            fail Fail { why: "line $number: expected a JSON object" }
+        } else {
+            parse_spec(line, op) catch { Fail { why } => fail Fail { why: "line $number: $why" } }
+        }
+        if job.op is .None { job.op = .Some(op) }
+        jobs.push(job)
+    }
+    jobs
+}
+
+/// The jobs that the arguments and the input file describe.
+pub fn load_jobs(c: Cli) -> Vec<json.JobRequest> needs { Win32, std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let jobs: Vec<json.JobRequest> = []
+    for raw in c.items { jobs.push(parse_spec(raw, c.jobs.op)?) }
+    if c.file is .Some(path) { jobs.append_move(parse_lines(read_input(path)?, c.jobs.op, c.verb is .Batch)?) }
+    jobs
+}
+
+/// Whether some job may name a symbol, going by how its addresses start.
+pub fn may_name_symbols(jobs: Vec<json.JobRequest>) -> bool {
+    jobs.view_of().any { j => may_be_name(j.target) || may_be_name(j.start) || may_be_name(j.end) }
+}
+
+priv fn may_be_name(address: Option<str>) -> bool {
+    address is .Some(s) && !s.starts_with("0x") && !s.starts_with("va:0x")
+}
+
+/// One job per exported address, named after its first export.
+pub fn export_jobs(bin: binary.Binary) -> Vec<json.JobRequest> {
+    let jobs: Vec<json.JobRequest> = []
+    let seen: Set<u64> = Set.new()
+    for s in bin.symbols {
+        if s.is_export && s.executable && seen.insert(s.va) {
+            jobs.push(json.JobRequest { id: .Some(.Text(s.name.clone())), target: .Some("va:0x${hex(s.va)}") })
+        }
+    }
+    jobs
+}
+
+/// Rough number of whole-binary passes the jobs would take without the index.
+pub fn estimate_queries(jobs: Vec<json.JobRequest>, d: JobDefaults) -> u64 {
+    let n: u64 = 0
+    for j in jobs {
+        n += match j.op ?? d.op {
+            .Func => if (j.criteria ?? d.criteria) is .Minimal { 64 } else { 1 },
+            .Xref => 16,
+            .Range => if j.check_unique ?? d.check_unique { 1 } else { 0 },
+            .Addr | .Scan => 1,
+        }
+    }
+    n
+}

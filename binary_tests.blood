@@ -1,0 +1,126 @@
+namespace sigmaker.binary
+
+/// A PE32+ image at 0x140000000 with one section: RVA 0x1000, file offset 0x200, 0x200 bytes.
+priv fn pe_image() -> Vec<u8> {
+    let d: Vec<u8> = Vec.filled(0x400, 0)
+    d.put_u16_le(0, 0x5A4D)
+    d.put_u32_le(60, 64)
+    d.put_u32_le(64, 0x4550)
+    d.put_u16_le(68, 0x8664)
+    d.put_u16_le(70, 1)
+    d.put_u16_le(84, 160)
+    d.put_u16_le(88, 0x20B)
+    d.put_u32_le(104, 0x1000)
+    d.put_u64_le(112, 0x1_4000_0000)
+    d.put_u32_le(144, 0x2000)
+    d.put_u32_le(196, 6)
+    d.put_u32_le(256, 0x200)
+    d.put_u32_le(260, 0x1000)
+    d.put_u32_le(264, 0x200)
+    d.put_u32_le(268, 0x200)
+    d.put_u32_le(284, 0x6000_0020)
+    put(mut d, 248, ".text")
+    d
+}
+
+priv fn put(mut d: Vec<u8>, at: u64, s: str) {
+    for i in 0..s.len() { d[at + i] = s.byte(i) }
+}
+
+/// Five functions: `a` and `b` are one, the second is a forwarder, the third nameless, the fourth unused, the fifth `c`.
+priv fn with_exports() -> Vec<u8> {
+    let d = pe_image()
+    d.put_u32_le(200, 0x1000)
+    d.put_u32_le(204, 0x80)
+    for (at, x) in [(16u64, 5u32), (20, 5), (24, 4), (28, 0x1080), (32, 0x10A0), (36, 0x10C0)] {
+        d.put_u32_le(0x200 + at, x)
+    }
+    for (i, rva) in [(0u64, 0x1100u32), (1, 0x1040), (2, 0x1110), (4, 0x1120)] { d.put_u32_le(0x280 + i * 4, rva) }
+    for (i, function) in [(0u64, 4u16), (1, 0), (2, 1), (3, 0)] {
+        d.put_u32_le(0x2A0 + i * 4, 0x10D0 + i.to_u32() * 4)
+        d.put_u16_le(0x2C0 + i * 2, function)
+    }
+    put(mut d, 0x240, "x.y")
+    put(mut d, 0x2D0, "c")
+    put(mut d, 0x2D4, "a")
+    put(mut d, 0x2D8, "fwd")
+    put(mut d, 0x2DC, "b")
+    d
+}
+
+priv fn resolved(b: Binary, s: str, mode: sigmaker.AddrMode) -> str {
+    try { std.text.fmt_hex_u64(b.resolve(s, mode)?, 0) } catch { sigmaker.Fail { why } => why.clone() }
+}
+
+test "exports come in ordinal order with aliases and without forwarders" {
+    let d = with_exports()
+    let b = load("t.dll", d, sigmaker.LoadOptions {})?
+    let names = std.text.join([s.name.clone() for s in b.symbols], " ")
+    assert names == "a b ordinal_7 c"
+    assert b.symbols[1].va == 0x1_4000_1100 && b.symbols[1].executable
+    let .Some(s) = b.symbol_at(0x1_4000_1100) else { fail sigmaker.Fail { why: "no symbol" } }
+    assert s.name == "a"
+}
+
+test "address expressions" {
+    let d = with_exports()
+    let b = load("t.dll", d, sigmaker.LoadOptions {})?
+    // Once by searching and once through the name index.
+    for _ in 0..2 {
+        assert resolved(b, "b+0x10", .Auto) == "140001110"
+        assert resolved(b, "sym: b - 10h", .Auto) == "1400010f0"
+        // `a` and `c` are symbols, `d` is a number.
+        assert resolved(b, "c", .Va) == "140001120"
+        assert resolved(b, "0xC", .Va) == "c"
+        assert resolved(b, "d", .Va) == "d"
+        assert resolved(b, "sym:d", .Va) == "symbol 'd' not found"
+        b.index_names()
+    }
+    assert resolved(b, "1100", .Auto) == "140001100"
+    assert resolved(b, "140001100", .Auto) == "140001100"
+    assert resolved(b, "9000", .Auto) == "9000"
+    assert resolved(b, "+1100", .Va) == "140001100"
+    assert resolved(b, " Off : 2ff ", .Va) == "1400010ff"
+    assert resolved(b, "off:400", .Va) == "file offset 0x400 is not mapped to any section"
+    assert resolved(b, "rva:ffffffffffffffff", .Va) == "RVA overflow: rva:ffffffffffffffff"
+    assert resolved(b, "va:x", .Va) == "invalid hex 'x': invalid digit found in string"
+    assert resolved(b, "nope", .Auto) == "unknown symbol or invalid address 'nope'"
+}
+
+test "a relocation mask covers relocations that start before the range" {
+    let d = pe_image()
+    d.put_u32_le(240, 0x1000)
+    d.put_u32_le(244, 16)
+    d.put_u32_le(0x200, 0x1000)
+    d.put_u32_le(0x204, 16)
+    // Out of order, with a duplicate and padding.
+    for (i, entry) in [(0u64, 0x3110u16), (1, 0xA100), (2, 0x3110), (3, 0)] { d.put_u16_le(0x208 + i * 2, entry) }
+    let b = load("t.dll", d, sigmaker.LoadOptions {})?
+    assert b.relocs.len() == 2
+    assert b.reloc_mask(0x1_4000_1100, 5) == 0b1_1111
+    assert b.reloc_mask(0x1_4000_1106, 16) == 0b11_1100_0000_0011
+    assert b.reloc_mask(0x1_4000_1106, 64) == 0b11_1100_0000_0011
+    assert b.reloc_mask(0x1_4000_1114, 8) == 0
+    assert b.reloc_mask(0x1000, 8) == 0
+}
+
+test "an ELF file without section headers is described by its segments" {
+    let d: Vec<u8> = Vec.filled(0x100, 0)
+    d.put_u32_be(0, 0x7F45_4C46)
+    d.put_u32_be(4, 0x0102_0100)
+    d.put_u16_be(18, 8)
+    d.put_u32_be(24, 0x40_0080)
+    d.put_u32_be(28, 52)
+    d.put_u16_be(42, 32)
+    d.put_u16_be(44, 1)
+    // Asks for more bytes than the file has.
+    let segment: [u32; 7] = [1, 0, 0x40_0000, 0x40_0000, 0x1000, 0x3000, 5]
+    for i in 0..7 { d.put_u32_be(52 + i * 4, segment[i]) }
+    let b = load("t", d, sigmaker.LoadOptions { image_base: .Some(0x1_0000) })?
+    assert b.arch.debug() == "Unsupported(\"Mips\")" && b.entry_va == .Some(0x1_0080)
+    assert b.sections.len() == 1
+    let s = b.sections[0]
+    assert s.name == "LOAD0" && s.va == 0x1_0000 && s.vsize == 0x3000 && s.file_len == 0x100
+    assert s.executable && s.readable && !s.writable
+    assert b.max_va == 0x1_3000 && b.bytes_at(0x1_00FF).len() == 1 && b.bytes_at(0x1_0100).is_empty()
+}

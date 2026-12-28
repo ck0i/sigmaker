@@ -1,0 +1,397 @@
+/// Length, control flow and operand layout of x86 instructions, judged valid or not exactly like iced-x86 1.22.
+///
+/// An instruction is looked up by its row (mode, opcode map and mandatory prefix), opcode and, for groups, ModRM.
+/// The leaf found there says in which contexts (REX.W, 66 or vector length, EVEX.b and z) it is valid, what
+/// follows ModRM, and which rules its registers obey.
+namespace sigmaker.x86
+
+@derive(Copy, Eq)
+pub enum Flow { Next, Jump, IndirectJump, Cond, Return, Call, IndirectCall, Interrupt, Exception, Other }
+
+@derive(Copy, Eq)
+pub enum Status { Ok, Invalid, NoMoreBytes }
+
+@derive(Copy, Eq)
+pub enum Name { Lea, Int3, Ud2, Other }
+
+/// A decoded instruction. Field positions count from its first byte, and a field that isn't there has length 0.
+/// Only `ip`, `len` and `status` mean anything unless the status is `Ok`.
+pub struct Insn {
+    pub ip: u64
+    /// Bytes consumed, also when invalid.
+    pub len: u64
+    /// `NoMoreBytes` if the code ends before the instruction does. An instruction over 15 bytes is just invalid.
+    pub status: Status
+    /// `Other` is `xbegin`, whose branch is taken when the transaction aborts.
+    pub flow: Flow = .Exception
+    pub name: Name = .Other
+    /// A direct far jump or call.
+    pub far: bool = false
+    /// Where a near branch goes, 0 for anything else.
+    pub target: u64 = 0
+    pub ip_rel: bool = false
+    /// Displacement of the memory operand, or the address it stands for if it is relative to the instruction pointer.
+    pub disp: u64 = 0
+    pub disp_at: u64 = 0
+    pub disp_len: u64 = 0
+    /// First immediate, branch offset or far pointer offset.
+    pub imm_at: u64 = 0
+    pub imm_len: u64 = 0
+    /// Second immediate or far pointer selector.
+    pub imm2_at: u64 = 0
+    pub imm2_len: u64 = 0
+    /// Value of a 32- or 64-bit immediate operand, sign-extended if the instruction does that.
+    pub imm: Option<u64> = .None
+    pub fs_gs: bool = false
+    /// Memory is addressed with both a base and an index register.
+    pub indexed: bool = false
+}
+
+/// Everything the bytes up to the opcode say.
+priv struct Prefix {
+    /// Position after the opcode.
+    pos: u64
+    op: u64
+    /// Opcode space and map, as numbered by the table's rows.
+    map: u64
+    /// Mandatory prefix: none, 66, F3, F2.
+    pp: u64
+    /// W | L << 1 | b << 3 | z << 4. Legacy opcodes have "66 is present" in place of L.
+    context: u64
+    /// What the prefixes add to the numbers of the reg, rm and index registers.
+    reg: u64 = 0
+    rm: u64 = 0
+    index: u64 = 0
+    /// Register in vvvv, with V' in bit 4.
+    v: u64 = 0
+    opmask: u64 = 0
+    /// Invalid whatever the opcode is.
+    broken: bool = false
+}
+
+/// Where each opcode space starts in `Prefix.map`, and how many maps there are.
+priv const VEX: u64 = 4
+priv const XOP: u64 = 8
+priv const EVEX: u64 = 11
+priv const MAPS: u64 = 19
+
+priv const FLOWS: [Flow; 10] = [
+    .Next, .Jump, .IndirectJump, .Cond, .Return, .Call, .IndirectCall, .Interrupt, .Exception, .Other,
+]
+priv const NAMES: [Name; 4] = [.Lea, .Int3, .Ud2, .Other]
+
+/// Decodes the instruction at `code[at..]` as 64-bit or 32-bit code located at `ip`. `at` must be inside `code`.
+@overflow(wrap)
+pub fn decode(bits: u32, code: [u8], at: u64, ip: u64) -> Insn {
+    let long = bits == 64
+    let room = code.len() - at
+    let end = if room < 15 { code.len() } else { at + 15 }
+
+    let pos = at
+    let op: u64 = 0
+    let rex: u64 = 0
+    let repeat: u64 = 0
+    let short = false
+    let resize = false
+    let lock = false
+    let fs_gs = false
+    loop {
+        if pos >= end { return refuse(ip, at, end + 1, end) }
+        op = code[pos].to_u64()
+        pos += 1
+        if long && op & 0xF0 == 0x40 {
+            rex = op
+            continue
+        }
+        match op {
+            0x66 => short = true,
+            0x67 => resize = true,
+            0xF0 => lock = true,
+            0xF2 => repeat = 3,
+            0xF3 => repeat = 2,
+            0x64 | 0x65 => fs_gs = true,
+            0x26 | 0x2E | 0x36 | 0x3E => fs_gs = fs_gs && long,
+            _ => break,
+        }
+        rex = 0
+    }
+
+    let p = Prefix {
+        pos
+        op
+        map: 0
+        pp: if repeat != 0 { repeat } else { bit(short) }
+        context: rex >> 3 & 1 | bit(short) << 1
+        reg: (rex & 4) << 1
+        rm: (rex & 1) << 3
+        index: (rex & 2) << 2
+    }
+    if op == 0x0F {
+        p.op = byte(code, pos)
+        p.map = 1
+        p.pos += 1
+        if p.op == 0x38 || p.op == 0x3A {
+            p.map = if p.op == 0x38 { 2 } else { 3 }
+            p.op = byte(code, pos + 1)
+            p.pos += 1
+        }
+    } else if is_vector(long, op, byte(code, pos)) {
+        p = vector(long, code, p, rex != 0)
+        if p.map >= MAPS { return refuse(ip, at, p.pos, end) }
+    }
+
+    let row = (if long { p.map } else { p.map + MAPS }) << 2 | p.pp
+    let item = BLOCKS[ROWS[row << 4 | p.op >> 4].to_u64() << 4 | p.op & 15].to_u64()
+    let shape = item & 3
+    let modrm: u64 = 0xC0
+    pos = p.pos
+    if shape != 0 {
+        modrm = byte(code, pos)
+        pos += 1
+    }
+    let registers = modrm >= 0xC0
+    let reg = modrm >> 3 & 7
+    let pick = match shape {
+        0 => 0,
+        1 => bit(registers),
+        2 => bit(registers) << 3 | reg,
+        _ => if registers { 8 + (modrm & 63) } else { reg },
+    }
+    let leaf = LEAVES[PICKS[(item >> 2) + pick].to_u64()]
+    let mask = MASKS[leaf >> 28 & 255] >> p.context
+    if mask >> 32 & 1 != 0 { return refuse(ip, at, pos, end) }
+
+    let disp: u64 = 0
+    let disp_at: u64 = 0
+    let disp_len: u64 = 0
+    let ip_rel = false
+    let indexed = leaf & XLAT != 0
+    let wide = long && (!resize || leaf & MPX != 0)
+    let sib = false
+    let rm = modrm & 7 | p.rm
+    if !registers && leaf & NO_MEM == 0 {
+        let mode = modrm >> 6
+        disp_len = if mode == 2 { 4 } else { mode }
+        if long || !resize {
+            if rm & 7 == 4 {
+                let b = byte(code, pos)
+                pos += 1
+                sib = true
+                rm = b >> 3 & 7 | p.index
+                indexed = rm != 4
+                if leaf & VSIB != 0 {
+                    rm |= p.v & 16
+                    indexed = true
+                }
+                if mode == 0 && b & 7 == 5 {
+                    disp_len = 4
+                    indexed = false
+                }
+            } else if modrm & 0xC7 == 5 {
+                disp_len = 4
+                ip_rel = long
+            }
+        } else {
+            indexed = rm < 4
+            disp_len = if modrm & 0xC7 == 6 { 2 } else { mode }
+        }
+        if disp_len != 0 {
+            disp_at = pos - at
+            disp = signed(code, pos, disp_len)
+            pos += disp_len
+            if disp_len == 1 { disp <<= SCALES[leaf >> 36] >> ((p.context & 15) << 2) & 15 }
+            if !wide { disp &= if long || !resize { 0xFFFF_FFFF } else { 0xFFFF } }
+        }
+    }
+
+    let tail = leaf >> 18 & 15
+    let valid = mask & 1 != 0 && !p.broken && (!lock || leaf & LOCK != 0)
+    let far = false
+    let target: u64 = 0
+    let imm: Option<u64> = .None
+    let imm_at: u64 = 0
+    let imm_len: u64 = 0
+    let imm2_len: u64 = 0
+    if tail != 0 {
+        let ending = ENDS[tail << 3 | bit(long) << 2 | p.context & 3].to_u64()
+        imm_len = ending & 15
+        imm2_len = ending >> 4 & 15
+        imm_at = pos - at
+        let from = pos
+        pos += imm_len + imm2_len
+        match ending >> 8 {
+            PLAIN => {}
+            HIDDEN => imm_len = 0,
+            UNSIGNED => imm = .Some(unsigned(code, from, imm_len)),
+            SIGNED => imm = .Some(signed(code, from, imm_len)),
+            NEAR => {
+                target = ip + (pos - at) + signed(code, from, imm_len)
+                if !long { target &= 0xFFFF_FFFF }
+            }
+            NEAR16 => target = ip + (pos - at) + signed(code, from, imm_len) & 0xFFFF,
+            FAR => far = true,
+            ABSOLUTE => {
+                disp_at = imm_at
+                disp_len = if wide { 8 } else if long || !resize { 4 } else { 2 }
+                disp = unsigned(code, from, disp_len)
+                pos += disp_len
+            }
+            _ => {
+                let suffix = byte(code, from)
+                pos += 1
+                valid = valid && SUFFIXES[suffix >> 6] >> (suffix & 63) & 1 != 0
+            }
+        }
+    }
+    if ip_rel {
+        disp += ip + (pos - at)
+        if !wide { disp &= 0xFFFF_FFFF }
+    }
+
+    if !valid || pos > end || breaks_rule(leaf, long, resize, sib, ip_rel, reg | p.reg, rm, p) {
+        return refuse(ip, at, pos, end)
+    }
+    Insn {
+        ip
+        len: pos - at
+        status: .Ok
+        flow: FLOWS[leaf >> 22 & 15]
+        name: NAMES[leaf >> 26 & 3]
+        far
+        target
+        ip_rel
+        disp
+        disp_at
+        disp_len
+        imm_at: if imm_len != 0 { imm_at } else { 0 }
+        imm_len
+        imm2_at: if imm2_len != 0 { imm_at + imm_len } else { 0 }
+        imm2_len
+        imm
+        fs_gs
+        indexed
+    }
+}
+
+/// Whether an opcode starts a VEX, XOP or EVEX prefix, given the byte after it.
+priv fn is_vector(long: bool, op: u64, next: u64) -> bool {
+    match op {
+        0x62 | 0xC4 | 0xC5 => long || next >= 0xC0,
+        0x8F => next & 0x1F >= 8,
+        _ => false,
+    }
+}
+
+/// Reads the rest of the VEX, XOP or EVEX prefix that `p` stops in. The map is `MAPS` if there is no such map.
+@overflow(wrap)
+priv fn vector(long: bool, code: [u8], p: Prefix, rex: bool) -> Prefix {
+    let a = byte(code, p.pos)
+    let b = byte(code, p.pos + 1)
+    let broken = rex || p.pp != 0
+    if p.op == 0xC5 {
+        return Prefix {
+            pos: p.pos + 2
+            op: b
+            map: VEX + 1
+            pp: a & 3
+            context: a >> 1 & 2
+            reg: ~a >> 4 & 8
+            v: ~a >> 3 & 15
+            broken
+        }
+    }
+    let high = if long { ~a } else { 0 }
+    let c = byte(code, p.pos + 2)
+    let q = Prefix {
+        pos: p.pos + 3
+        op: c
+        map: MAPS
+        pp: b & 3
+        context: b >> 7 | b >> 1 & 2
+        reg: high >> 4 & 8
+        rm: high >> 2 & 8
+        index: high >> 3 & 8
+        v: ~b >> 3 & 15
+        broken
+    }
+    let map = a & 0x1F
+    if p.op == 0xC4 {
+        if map < XOP - VEX { q.map = VEX + map }
+    } else if p.op == 0x8F {
+        if map - 8 < EVEX - XOP { q.map = XOP + map - 8 }
+    } else {
+        q.pos += 1
+        q.op = byte(code, p.pos + 3)
+        // Map 0 has no valid opcodes.
+        q.map = if a & 8 == 0 && b & 4 != 0 { EVEX + (a & 7) } else { EVEX }
+        q.context = b >> 7 | c >> 4 & 6 | c >> 1 & 8 | c >> 3 & 16
+        q.reg |= high & 16
+        q.rm |= q.index << 1
+        q.v |= (~c & 8) << 1
+        q.opmask = c & 7
+        q.broken = broken || !long && c & 8 == 0 || c >= 0x80 && q.opmask == 0
+    }
+    q
+}
+
+/// Whether the registers and addressing of an instruction break a rule of its leaf. `rm` is the register operand,
+/// or the index register of a memory operand.
+priv fn breaks_rule(
+    leaf: u64,
+    long: bool,
+    resize: bool,
+    sib: bool,
+    ip_rel: bool,
+    reg: u64,
+    rm: u64,
+    p: Prefix,
+) -> bool {
+    if leaf & RULES == 0 { return false }
+    let v = if long { p.v } else { p.v & 7 }
+    let named = if leaf & VSIB != 0 { p.v & 15 } else { p.v }
+    leaf & R_CLEAR != 0 && reg & 8 != 0
+        || leaf & R2_CLEAR != 0 && reg & 16 != 0
+        || leaf & B_CLEAR != 0 && p.rm != 0
+        || leaf & V_CLEAR != 0 && named != 0
+        || leaf & V_LOW != 0 && v > 7
+        || leaf & K_NONE != 0 && p.opmask != 0
+        || leaf & K_SOME != 0 && p.opmask == 0
+        || leaf & REG_NOT_V != 0 && reg == v
+        || leaf & REG_NOT_RM != 0 && reg == rm
+        || leaf & V_NOT_RM != 0 && v == rm
+        || leaf & SIB != 0 && !sib
+        || leaf & MPX != 0 && !long && resize
+        || leaf & NO_RIP != 0 && ip_rel
+        || leaf & ADDR32 != 0 && resize != long
+}
+
+/// The result for bytes that aren't an instruction, found out after reading up to `pos`.
+@cold
+priv fn refuse(ip: u64, at: u64, pos: u64, end: u64) -> Insn {
+    // A read past the 15-byte limit is an invalid instruction, not a truncated one.
+    if pos <= end { return Insn { ip, len: pos - at, status: .Invalid } }
+    Insn { ip, len: end - at, status: if end - at == 15 { .Invalid } else { .NoMoreBytes } }
+}
+
+priv fn bit(set: bool) -> u64 { if set { 1 } else { 0 } }
+
+/// The byte at `at`, 0 past the end. Whoever reads there finds out from the position it ends up at.
+priv fn byte(code: [u8], at: u64) -> u64 { if at < code.len() { code[at].to_u64() } else { 0 } }
+
+/// The `size` bytes at `at` in the high end of a word, zeroes standing in for those past the end.
+@overflow(wrap)
+priv fn top(code: [u8], at: u64, size: u64) -> u64 {
+    if at + 8 <= code.len() { return std.bytes.load_u64_le(code, at) << 64 - (size << 3) }
+    let word: u64 = 0
+    for i in 0..size { word |= byte(code, at + i) << (i << 3) }
+    word << 64 - (size << 3)
+}
+
+@overflow(wrap)
+priv fn unsigned(code: [u8], at: u64, size: u64) -> u64 { top(code, at, size) >> 64 - (size << 3) }
+
+@overflow(wrap)
+priv fn signed(code: [u8], at: u64, size: u64) -> u64 {
+    let unused: u64 = 64 - (size << 3)
+    (top(code, at, size).to_i64() >> unused.to_i64()).to_u64()
+}

@@ -1,0 +1,261 @@
+/// Turns addresses into signatures.
+namespace sigmaker
+
+/// Everything a query reads: the binary, its functions and the search engine over it.
+pub struct Session {
+    pub bin: view binary.Binary
+    pub funcs: Functions
+    pub engine: Engine
+}
+
+@derive(Copy, Eq)
+pub enum SigKind { Function, FunctionXref, Address, Range, Xref }
+
+pub struct Generated {
+    pub kind: SigKind
+    pub sig: Sig
+    pub va: u64
+    pub target: u64
+    pub func: Option<Chunk> = .None
+    /// Distance of the signature from the function's entry.
+    pub offset: u64 = 0
+    pub criteria: Option<Criteria> = .None
+    /// `.None` when uniqueness wasn't checked.
+    pub matches: Option<u64> = .Some(1)
+    pub xref: Option<XrefMeta> = .None
+    pub note: Option<str> = .None
+}
+
+pub struct XrefMeta {
+    pub from: Xref
+    /// Offset of the referencing instruction in the signature.
+    pub lead: u64
+    pub checked: u64
+}
+
+@derive(Copy)
+pub struct FuncOptions {
+    pub criteria: Criteria
+    pub max_entry_bytes: u64
+    pub min_bytes: u64
+    pub max_func_bytes: u64
+    pub mask_mode: MaskMode
+}
+
+@derive(Copy)
+pub struct XrefOptions {
+    pub max_kind: XrefKind
+    pub max_refs: u64
+    pub backward: bool
+    pub min_bytes: u64
+    pub mask_mode: MaskMode
+}
+
+@derive(Copy)
+pub struct RangeOptions {
+    pub min_bytes: u64
+    pub mask_mode: MaskMode
+    /// Drop trailing wildcards.
+    pub trim: bool
+    pub check_unique: bool
+}
+
+pub enum Direct {
+    Found(Generated)
+    NeedsXref { func: Chunk, reason: str }
+}
+
+/// Name for a result: the function's own symbol, else whatever is at the target.
+pub fn Generated.symbol(g: Generated, bin: binary.Binary) -> Option<view str> {
+    if g.kind != .Address && g.kind != .Range && g.func is .Some(f) && bin.symbol_at(f.start) is .Some(s) { return .Some(s.name) }
+    if bin.symbol_at(g.target) is .Some(s) { .Some(s.name) } else { .None }
+}
+
+priv fn Session.decode(q: Session, va: u64, max_bytes: u64, scope: Option<JumpScope>, mode: MaskMode) -> Stream fails { Fail } {
+    Stream.decode(q.bin, q.funcs, va, max_bytes, scope, mode, false)?
+}
+
+/// The shortest unique signature starting exactly at `va`, decoding only as far as needed. Also
+/// returns the stream so callers can tell why nothing was found.
+priv fn Session.unique_at(q: Session, va: u64, limit: u64, scope: Option<JumpScope>, mode: MaskMode, wanted: Ends) -> (Stream, Option<u64>)
+    needs { std.tasks.Tasks } fails { Fail }
+{
+    let window: u64 = 64
+    let ends = wanted
+    loop {
+        let s = q.decode(va, std.num.min(limit, window), scope, mode)?
+        let end = q.engine.shortest_unique(s, 0, ends)
+        // The longest instruction has 15 bytes, so a bigger gap means that decoding has stopped.
+        if end is .Some(_) || window >= limit || s.len() + 15 <= window { return (s, end) }
+        // Every end inside this window has been ruled out.
+        ends.floor = std.num.max(ends.floor, s.len() + 1)
+        window *= 8
+    }
+}
+
+const TOO_SHORT: str = "function too short for minimum signature length"
+
+priv fn fall_back(func: Chunk, why: str) -> Direct { .NeedsXref { func, reason: "$why; fell back to xref" } }
+
+/// Tries to find a unique signature inside the function body.
+pub fn Session.direct(q: Session, target: u64, size: Option<u64>, o: FuncOptions) -> Direct needs { std.tasks.Tasks } fails { Fail } {
+    let func = q.funcs.resolve(q.bin, target, size, o.max_func_bytes)?
+    let len = std.num.min(func.size(), std.num.max(o.max_func_bytes, 16))
+    let min_len = std.num.max(o.min_bytes, 1)
+    if q.engine.position_of(func.start) is .None {
+        fail Fail { why: "function at 0x${hex(func.start)} is outside the configured --scope" }
+    }
+
+    let start: u64 = 0
+    let end: Option<u64> = .None
+    let s = if o.criteria is .Entry {
+        let capped = o.max_entry_bytes > 0 && o.max_entry_bytes < len
+        let ends = Ends { min_len, bytewise: true, cap: if capped { o.max_entry_bytes } else { len } }
+        // Leave room for the instruction that straddles the cap.
+        let (s, found) = q.unique_at(func.start, std.num.min(len, ends.cap.saturating_add(15)), .Some(func.scope()), o.mask_mode, ends)?
+        if found is .None {
+            let long_enough = ends.next(s, 0, 0) is .Some(_)
+            return fall_back(func, if long_enough && capped { "entry-point signature exceeded max_entry_bytes" }
+                else if long_enough { "function body is not unique" }
+                else if capped { "entry-point prefix within max_entry_bytes too short after trimming" }
+                else { TOO_SHORT })
+        }
+        end = found
+        s
+    } else {
+        let s = q.decode(func.start, len, .Some(func.scope()), o.mask_mode)?
+        // Nothing inside a duplicated body can be unique, so this check covers both criteria.
+        let full = concrete_end(s.sig.mask)
+        let whole = Ends { min_len, bytewise: true, floor: full, cap: full }
+        if whole.next(s, 0, 0) is .None { return fall_back(func, TOO_SHORT) }
+        end = q.engine.shortest_unique(s, 0, whole)
+        if end is .None { return fall_back(func, "function body is not unique") }
+        if o.criteria is .Minimal {
+            let .Some(best) = q.minimal(s, min_len) else { return fall_back(func, "no valid minimal signature found in function") }
+            start = best.0
+            end = .Some(best.1)
+        }
+        s
+    }
+    .Found(Generated {
+        kind: .Function, sig: s.cut(start, end ?? 0), va: func.start.wrapping_add(start), target, func: .Some(func), offset: start,
+        criteria: .Some(o.criteria),
+    })
+}
+
+/// The instruction-aligned unique signature with the lowest rank, earliest start on ties.
+priv fn Session.minimal(q: Session, s: Stream, min_len: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+    let best = WORST
+    let found: Option<(u64, u64)> = .None
+    for start in s.starts {
+        let .Some(end) = q.engine.shortest_unique(s, start, Ends { min_len, beat: best }) else { continue }
+        best = s.rank(start, end)
+        found = .Some((start, end))
+        if best == (Rank { size: min_len, wildcards: 0 }) { break }
+    }
+    found
+}
+
+/// The lowest-ranked unique signature that leads to a reference to `lookup`, verifying candidates lazily.
+pub fn Session.xref(q: Session, lookup: u64, refs: [RawXref], o: XrefOptions) -> Generated needs { std.tasks.Tasks } fails { Fail } {
+    let known: u64 = 4096
+    let unknown: u64 = 256
+    let min_len = std.num.max(o.min_bytes, 1)
+    let best = WORST
+    let found: Option<Generated> = .None
+    let checked: Vec<Xref> = []
+
+    // Forward-only signatures starting right at the reference, like SigMakerEx.
+    for raw in refs {
+        if raw.kind > o.max_kind { continue }
+        if o.max_refs > 0 && checked.len() == o.max_refs { break }
+        let .Some(x) = raw.verify(q.bin, q.funcs) else { continue }
+        checked.push(x.clone())
+        let limit = q.extent(x.from, known, unknown)
+        let (s, end) = q.unique_at(x.from, limit, q.funcs.scope_at(x.from), o.mask_mode, Ends { min_len, beat: best }) catch { Fail { .. } => continue }
+        let .Some(end) = end else { continue }
+        best = s.rank(0, end)
+        found = .Some(Generated { kind: .Xref, sig: s.cut(0, end), va: x.from, target: lookup, xref: .Some(XrefMeta { from: x, lead: 0, checked: 0 }) })
+        // SigMakerEx's "good enough" threshold.
+        if best.size <= min_len.saturating_add(5) && best.wildcards <= 4 { break }
+    }
+
+    // Otherwise lead in with up to 8 instructions from the same chunk.
+    if found is .None && o.backward {
+        for x in checked {
+            let .Some(c) = x.chunk else { continue }
+            let lead = x.from - c.start
+            if lead == 0 || lead > known { continue }
+            let s = q.decode(c.start, std.num.min(c.end - c.start, lead + unknown), q.funcs.scope_at(c.start), o.mask_mode) catch { Fail { .. } => continue }
+            if !has(s.starts, lead) { continue }
+            let at = count_up_to(s.starts, lead) - 1
+            for back in 1..=std.num.min(at, 8) {
+                let start = s.starts[at - back]
+                // The signature has to reach the reference's opcode to be able to resolve it.
+                let ends = Ends { min_len, floor: lead + x.disp_at, beat: best }
+                let .Some(end) = q.engine.shortest_unique(s, start, ends) else { continue }
+                best = s.rank(start, end)
+                found = .Some(Generated {
+                    kind: .Xref, sig: s.cut(start, end), va: c.start + start, target: lookup,
+                    xref: .Some(XrefMeta { from: x, lead: lead - start, checked: 0 }),
+                })
+                break
+            }
+        }
+    }
+
+    let .Some(g) = found else {
+        fail Fail { why: if checked.is_empty() { "no code cross-references found for 0x${hex(lookup)}" } else {
+            "checked ${checked.len()} cross-reference(s) to 0x${hex(lookup)}, none yielded a unique signature"
+        } }
+    }
+    g.xref = .Some(XrefMeta { checked: checked.len(), ..(g.xref ?? return g) })
+    g
+}
+
+/// A unique signature starting exactly at `va`, inside or outside a function.
+pub fn Session.address(q: Session, va: u64, min_bytes: u64, max_bytes: u64, mode: MaskMode) -> Generated
+    needs { std.tasks.Tasks } fails { Fail }
+{
+    if q.engine.position_of(va) is .None { fail Fail { why: "address 0x${hex(va)} is outside any scanned initialized section" } }
+    let limit = if max_bytes == 0 { q.extent(va, std.u64.MAX, 4096) } else { q.extent(va, max_bytes, max_bytes) }
+    let (s, end) = q.unique_at(va, limit, q.funcs.scope_at(va), mode, Ends { min_len: std.num.max(min_bytes, 1) })?
+    let .Some(end) = end else {
+        fail Fail { why: "failed to find a unique signature at 0x${hex(va)} (decoded ${s.len()} bytes)" }
+    }
+    let func = q.funcs.at(va)
+    Generated { kind: .Address, sig: s.cut(0, end), va, target: va, func, offset: offset_in(func, va) }
+}
+
+/// The masked bytes of exactly `[from, to)`, unique or not.
+pub fn Session.range(q: Session, from: u64, to: u64, o: RangeOptions) -> Generated needs { std.tasks.Tasks } fails { Fail } {
+    let name = "range 0x${hex(from)}-0x${hex(to)}"
+    if to <= from { fail Fail { why: "invalid $name (end must exceed start)" } }
+    let len = to - from
+    if len < o.min_bytes { fail Fail { why: "$name is too small ($len bytes, minimum ${o.min_bytes})" } }
+    let code = q.bin.bytes_at(from)
+    if code.is_empty() { fail Fail { why: "address 0x${hex(from)} is not mapped" } }
+    if len > code.len() { fail Fail { why: "$name extends past the end of its section (${code.len()} bytes available)" } }
+
+    let sig = if o.mask_mode is .Off {
+        // Exact bytes need no decoding, so this also works on data.
+        Sig { bytes: code[..len].to_vec(), mask: Vec.filled(len, 0xFF) }
+    } else {
+        Stream.decode(q.bin, q.funcs, from, len, q.funcs.scope_at(from), o.mask_mode, true)?.sig
+    }
+    if o.trim { sig.trim() }
+    if sig.bytes.is_empty() { fail Fail { why: "$name produced an empty signature" } }
+    let matches: Option<u64> = if o.check_unique { .Some(q.engine.scan(sig.pattern(), 0, false).count) } else { .None }
+    let func = q.funcs.at(from)
+    Generated { kind: .Range, sig, va: from, target: from, func, offset: offset_in(func, from), matches }
+}
+
+priv fn offset_in(func: Option<Chunk>, va: u64) -> u64 { if func is .Some(f) { va.saturating_sub(f.start) } else { 0 } }
+
+/// How far linear decoding from `va` may run: to the end of its chunk, or up to the next known
+/// function when `va` isn't covered by any metadata.
+priv fn Session.extent(q: Session, va: u64, max_known: u64, max_unknown: u64) -> u64 {
+    if q.funcs.chunk_at(va) is .Some(c) { return std.num.min(c.end - va, max_known) }
+    let gap = if q.funcs.next_start(va) is .Some(next) { next - va } else { std.u64.MAX }
+    std.num.min(gap, max_unknown)
+}

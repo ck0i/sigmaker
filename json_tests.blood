@@ -1,0 +1,101 @@
+namespace sigmaker.json
+
+priv fn printed(text: [u8]) -> str {
+    let v = parse(text) catch { sigmaker.Fail { why } => return why }
+    let w = Writer.new(false)
+    w.value(v)
+    w.out.to_str() ?? ""
+}
+
+priv fn refusal(line: str) -> str {
+    let _ = request(line) catch { sigmaker.Fail { why } => return why }
+    ""
+}
+
+test "numbers keep serde_json's rounding and spelling" {
+    let cases: Vec<(str, str)> = [
+        ("-0", "-0.0"),
+        ("18446744073709551615", "18446744073709551615"),
+        ("18446744073709551616", "1.8446744073709552e+19"),
+        ("-9223372036854775808", "-9223372036854775808"),
+        ("-9223372036854775809", "-9.223372036854776e+18"),
+        ("0.00001", "0.00001"),
+        ("-0.0000125", "-0.0000125"),
+        ("1.5e-7", "1.5e-7"),
+        ("1e16", "1e+16"),
+        ("0e99999999999", "0.0"),
+        ("1e-99999999999", "0.0"),
+        ("1e99999999999", "number out of range at line 1 column 12"),
+        ("1.", "EOF while parsing a value at line 1 column 2"),
+        ("01", "invalid number at line 1 column 2"),
+    ]
+    for c in cases { assert printed(c.0) == c.1 }
+}
+
+test "strings are unescaped, checked and escaped again" {
+    assert printed(r#""\ud83d\ude00\u0041\/\b\u001F""#) == r#""😀A/\b\u001f""#
+    assert printed(r#""\ud83dx""#) == "unexpected end of hex escape at line 1 column 8"
+    assert printed(r#""\udc00""#) == "lone leading surrogate in hex escape at line 1 column 7"
+    assert printed(b"[\n\"ab\xE2\x82\"]") == "invalid unicode code point at line 2 column 4"
+    assert printed(b"\"a\nb\"") == "control character (\\u0000-\\u001F) found while parsing a string at line 2 column 0"
+}
+
+test "the last of several equal keys wins and keys are sorted" {
+    assert printed(r#"{"b":1,"a":2,"b":[3]}"#) == r#"{"a":2,"b":[3]}"#
+}
+
+test "only values that are kept count against the recursion limit" {
+    let deep = "[".repeat(200)
+    let closed = "]".repeat(200)
+    assert printed(deep) == "recursion limit exceeded at line 1 column 128"
+    assert refusal("{\"id\":$deep$closed}") == "recursion limit exceeded at line 1 column 133"
+    assert refusal("{\"other\":$deep$closed}") == ""
+}
+
+test "an array gives the fields in order" {
+    let nulls = "null,".repeat(18)
+    let job = request("[\"a\",{\"xref\":null},null,null,null,\" 0x10 \",${nulls}-7]")?
+    assert job.id is .Some(.Text(_))
+    assert job.op is .Some(.Xref)
+    assert job.size is .Some(16)
+    assert job.offset is .Some(-7)
+}
+
+test "refusals name the type and the position" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"limit":"é\u0301\u200b\n"}"#, r#"invalid type: string "é\u{301}\u{200b}\n", expected usize at line 1 column 27"#),
+        (r#"{"limit":-1}"#, "invalid value: integer `-1`, expected usize at line 1 column 11"),
+        (r#"{"id":[] }"#, "data did not match any variant of untagged enum JobId at line 1 column 10"),
+        (r#"{"id":[] ,"op":1}"#, "data did not match any variant of untagged enum JobId at line 1 column 9"),
+        (r#"{"op":1}"#, "expected value at line 1 column 7"),
+        (r#"{"op":"a","op":"b"}"#, "unknown variant `a`, expected one of `func`, `addr`, `range`, `xref`, `scan` at line 1 column 9"),
+        (r#"{"limit":1,"limit":1}"#, "duplicate field `limit` at line 1 column 18"),
+        (r#"{"size":"0xg"}"#, "invalid hex integer '0xg': invalid digit found in string at line 1 column 14"),
+        ("[1]", "invalid length 1, expected struct JobRequest with 25 elements at line 1 column 3"),
+    ]
+    for c in cases { assert refusal(c.0) == c.1 }
+}
+
+test "a parsed value is refused without a position" {
+    let v = parse(r#"[{"style":{"ida2":null}},{"op":7}]"#)?
+    let r = try requests_of(v)
+    assert r is .Err(_)
+    if r is .Err(e) { assert e.why == "invalid type: integer `7`, expected string or map" }
+}
+
+test "pretty output breaks lines only inside filled brackets" {
+    let w = Writer.new(true)
+    w.begin_object()
+    w.key("id")
+    w.id(.Number("1.0"))
+    w.key("none")
+    w.begin_array()
+    w.end_array()
+    w.key("sigs")
+    w.begin_array()
+    w.hex(0x1F)
+    w.float(std.f64.NAN)
+    w.end_array()
+    w.end_object()
+    assert w.out.to_str()? == "{\n  \"id\": 1.0,\n  \"none\": [],\n  \"sigs\": [\n    \"0x1F\",\n    null\n  ]\n}"
+}

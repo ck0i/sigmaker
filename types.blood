@@ -1,0 +1,146 @@
+/// Settings and small parsers that every stage shares.
+namespace sigmaker
+
+/// What went wrong, worded for the user.
+pub struct Fail {
+    pub why: str
+}
+
+@derive(Copy, Eq)
+pub enum OutputMode { Json, Jsonl, Text, Raw }
+
+@derive(Copy, Eq)
+pub enum SigStyle { Ida, IdaShort, Code, Inline }
+
+@derive(Copy, Eq)
+pub enum Criteria { Entry, Minimal, Full }
+
+@derive(Copy, Eq)
+pub enum MaskMode { Ex, Compat, Aggressive, Off }
+
+@derive(Copy, Eq)
+pub enum AddrMode { Auto, Va, Rva, Offset }
+
+@derive(Copy, Eq)
+pub enum IndexMode { Auto, On, Off }
+
+@derive(Copy, Eq)
+pub enum Op { Func, Addr, Range, Xref, Scan }
+
+@derive(Copy, Eq)
+pub enum Verb { Func, Addr, Range, Xref, Scan, Batch, Serve, Info, Funcs }
+
+@derive(Copy)
+pub struct LoadOptions {
+    pub raw: bool = false
+    /// Architecture of a raw blob, 64 or 32.
+    pub raw_bits: u32 = 64
+    /// The file is laid out by RVA, like a memory dump.
+    pub mapped: bool = false
+    pub image_base: Option<u64> = .None
+}
+
+/// What a job falls back to when it doesn't say.
+pub struct JobDefaults {
+    pub op: Op = .Func
+    pub addr_mode: AddrMode = .Auto
+    pub style: SigStyle = .Ida
+    pub mask_byte: u8 = 0xAE
+    pub code_wildcard: u8 = 0xCC
+    pub all_formats: bool = false
+    pub criteria: Criteria = .Entry
+    pub mask_mode: MaskMode = .Ex
+    pub min_bytes: u64 = 5
+    pub max_bytes: u64 = 256
+    pub max_entry_bytes: u64 = 0
+    pub max_scan_refs: u64 = 0
+    pub max_func_bytes: u64 = 262_144
+    pub no_xref: bool = false
+    pub xref_backward: bool = false
+    pub xref_lea: bool = false
+    pub check_unique: bool = false
+    pub no_trim: bool = false
+    pub limit: u64 = 100
+    pub count_only: bool = false
+    pub resolve_xref: bool = false
+    pub offset: i64 = 0
+}
+
+/// A parsed command line.
+pub struct Cli {
+    pub verb: Verb
+    pub binary: str
+    /// Targets, ranges or patterns given as arguments.
+    pub items: Vec<str> = []
+    /// `--targets-file`, `--patterns-file`, or `--input` for `batch`.
+    pub file: Option<str> = .None
+    pub all_exports: bool = false
+    pub ready: bool = false
+    pub filter: Option<str> = .None
+    pub min_size: u64 = 0
+    pub max_funcs: u64 = 1000
+    pub named_only: bool = false
+    pub output: OutputMode = .Json
+    pub pretty: bool = false
+    pub scope: str = "all"
+    pub load: LoadOptions = LoadOptions {}
+    pub index: IndexMode = .Auto
+    pub threads: u64 = 0
+    pub verbose: bool = false
+    pub jobs: JobDefaults = JobDefaults {}
+}
+
+/// Digits in `radix` with an optional leading `+`, refused with the same words as Rust's integer parser.
+pub fn parse_uint(s: str, radix: u64) -> u64 fails { Fail } {
+    let b: [u8] = s
+    if b.is_empty() { fail Fail { why: "cannot parse integer from empty string" } }
+    if b.starts_with(b"+") && b.len() > 1 { b = b[1..] }
+    let n: u64 = 0
+    for c in b {
+        let d = digit(c)
+        if d >= radix { fail Fail { why: "invalid digit found in string" } }
+        if n > (std.u64.MAX - d) / radix { fail Fail { why: "number too large to fit in target type" } }
+        n = n * radix + d
+    }
+    n
+}
+
+/// The value of a hex digit, 255 for anything else.
+pub fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    let low = c | 0x20
+    if low >= 'a' && low <= 'f' { (low - 'a').to_u64() + 10 } else { 255 }
+}
+
+/// The digits of `0x10`, `0X10`, `10h` or `10H`.
+pub fn hex_digits(s: str) -> Option<view str> {
+    if s.starts_with("0x") || s.starts_with("0X") { return .Some(s[2..]) }
+    if s.ends_with("h") || s.ends_with("H") { return .Some(s[..s.len() - 1]) }
+    .None
+}
+
+/// `s` without Unicode white space at either end.
+pub fn trim(s: str) -> view str {
+    let from: u64 = 0
+    while from < s.len() {
+        let c = std.text.decode_char(s, from)
+        if !is_space(c.c) { break }
+        from += c.len
+    }
+    let to = s.len()
+    while to > from {
+        let at = s.floor_char_boundary(to - 1)
+        if !is_space(std.text.decode_char(s, at).c) { break }
+        to = at
+    }
+    s[from..to]
+}
+
+priv fn is_space(c: u32) -> bool {
+    match c {
+        0x20 | 0x85 | 0xA0 | 0x1680 | 0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true,
+        x if x >= 0x09 && x <= 0x0D => true,
+        x if x >= 0x2000 && x <= 0x200A => true,
+        _ => false,
+    }
+}

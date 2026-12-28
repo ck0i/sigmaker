@@ -1,0 +1,20 @@
+namespace sigmaker
+
+test "a trailing size is told apart from an address prefix" {
+    assert split_size("0x140001000") == ("0x140001000", .None)
+    assert split_size("0x140001000:0x40") == ("0x140001000", .Some(0x40))
+    assert split_size("rva:0x1000") == ("rva:0x1000", .None)
+    assert split_size("rva:0x1000:64") == ("rva:0x1000", .Some(64))
+    assert split_size("sym:Foo::Bar") == ("sym:Foo::Bar", .None)
+    assert split_size("sym:Foo::Bar:0x20") == ("sym:Foo::Bar", .Some(0x20))
+    assert split_size("rva:0x10-rva:0x20") == ("rva:0x10-rva:0x20", .None)
+    assert split_size("sym:Foo-0x10:0x20") == ("sym:Foo-0x10", .Some(0x20))
+}
+
+test "job lines mix specs, JSON and comments" {
+    let jobs = parse_lines("# targets\n\n main = 0x1000 \r\n{\"target\":\"0x2000\",\"op\":\"addr\"}\n=0x3000", .Func, false)?
+    assert jobs.len() == 3 && jobs[0].id == .Some(.Text("main")) && jobs[0].target == .Some("0x1000")
+    assert jobs[1].op == .Some(.Addr) && jobs[2].id is .None && jobs[2].op == .Some(.Func)
+    let why = try { parse_lines("a=", .Func, false)?; "" } catch { Fail { why } => why.clone() }
+    assert why == "line 1: empty specification in 'a='"
+}

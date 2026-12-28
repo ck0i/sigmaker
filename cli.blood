@@ -1,0 +1,315 @@
+/// The program's own options, and the settings they turn into.
+namespace sigmaker.cli
+
+/// Parses the arguments after the program's name. `program` is the file name it was started as, for usage lines.
+/// Help, the version and mistakes come back as the `Exit` to end with.
+pub fn parse(args: Vec<str>, program: str, term: Term) -> sigmaker.Cli fails { Exit } {
+    let m = app().parse(args, program, term)?
+    let verb = verb_of(m.command)
+    let limit = m.number("limit", 0)
+    let base = sigmaker.JobDefaults {}
+    sigmaker.Cli {
+        verb,
+        binary: m.one("binary") ?? "",
+        items: m.all(items_of(verb)),
+        file: m.one(match verb { .Scan => "patterns-file", .Batch => "input", _ => "targets-file" }),
+        all_exports: m.has("all-exports"),
+        ready: m.has("ready"),
+        filter: m.one("filter"),
+        min_size: m.number("min-size", 0),
+        max_funcs: if verb is .Funcs { limit } else { 1000 },
+        named_only: m.has("named-only"),
+        output: m.pick("output", outputs(), [sigmaker.OutputMode.Json, .Jsonl, .Text, .Raw]),
+        pretty: m.has("pretty"),
+        scope: m.one("scope") ?? "all",
+        load: sigmaker.LoadOptions {
+            raw: m.has("raw"),
+            raw_bits: m.pick("arch", archs(), [64u32, 32]),
+            mapped: m.has("mapped"),
+            image_base: if m.one("image-base") is .Some(s) { .Some(parse_u64_hex(s) ?? 0) } else { .None },
+        },
+        index: m.pick("index", indexes(), [sigmaker.IndexMode.Auto, .On, .Off]),
+        threads: m.number("threads", 0),
+        verbose: m.has("verbose"),
+        jobs: sigmaker.JobDefaults {
+            op: match verb { .Addr => .Addr, .Range => .Range, .Xref => .Xref, .Scan => .Scan, _ => .Func },
+            addr_mode: m.pick("addr-mode", addr_modes(), [sigmaker.AddrMode.Auto, .Va, .Rva, .Offset]),
+            style: m.pick("style", styles(), [sigmaker.SigStyle.Ida, .IdaShort, .Code, .Inline]),
+            mask_byte: parse_byte(m.one("mask-byte") ?? "") ?? base.mask_byte,
+            code_wildcard: parse_byte(m.one("code-wildcard") ?? "") ?? base.code_wildcard,
+            all_formats: m.has("all-formats"),
+            criteria: m.pick("criteria", criteria(), [sigmaker.Criteria.Entry, .Minimal, .Full]),
+            mask_mode: m.pick("mask-mode", mask_modes(), [sigmaker.MaskMode.Ex, .Compat, .Aggressive, .Off]),
+            min_bytes: m.number("min-bytes", base.min_bytes),
+            max_bytes: m.number("max-bytes", base.max_bytes),
+            max_entry_bytes: m.number("max-entry-bytes", base.max_entry_bytes),
+            max_scan_refs: m.number("max-scan-refs", base.max_scan_refs),
+            max_func_bytes: m.number("max-func-bytes", base.max_func_bytes),
+            no_xref: m.has("no-xref"),
+            xref_backward: m.has("xref-backward"),
+            xref_lea: m.has("xref-lea"),
+            check_unique: m.has("check-unique"),
+            no_trim: m.has("no-trim"),
+            limit: if verb is .Scan { limit } else { base.limit },
+            count_only: m.has("count-only"),
+            resolve_xref: m.has("resolve-xref"),
+            offset: parse_signed(m.one("offset") ?? "0") ?? 0,
+        },
+    }
+}
+
+priv fn verb_of(command: str) -> sigmaker.Verb {
+    match command {
+        "func" => .Func,
+        "addr" => .Addr,
+        "range" => .Range,
+        "xref" => .Xref,
+        "scan" => .Scan,
+        "batch" => .Batch,
+        "serve" => .Serve,
+        "info" => .Info,
+        _ => .Funcs,
+    }
+}
+
+priv fn items_of(verb: sigmaker.Verb) -> str {
+    match verb {
+        .Range => "ranges",
+        .Scan => "patterns",
+        _ => "targets",
+    }
+}
+
+/// The value at the place where the given choice stands in `choices`, or the first one without a choice.
+priv fn Matches.pick<T: Copy>(m: Matches, name: str, choices: Vec<Choice>, values: [T]) -> T {
+    let given = m.one(name) ?? ""
+    values[choices.find_index({ c => c.answers(given) }) ?? 0]
+}
+
+priv fn Matches.number(m: Matches, name: str, fallback: u64) -> u64 {
+    if m.one(name) is .Some(s) { sigmaker.parse_uint(s, 10) ?? fallback } else { fallback }
+}
+
+/// A hex number like `0x1F`, `1Fh` or `1F`. Digits that overflow as hex are read as decimal.
+pub fn parse_u64_hex(s: str) -> u64 fails { sigmaker.Fail } {
+    let t = sigmaker.trim(s)
+    if sigmaker.hex_digits(t) is .Some(digits) { return number(digits, 16, "invalid hex integer '$s'")? }
+    sigmaker.parse_uint(t, 16) ?? number(t, 10, "invalid integer '$s'")?
+}
+
+/// A size in decimal, or in hex when written like `0x1F` or `1Fh`.
+pub fn parse_size(s: str) -> u64 fails { sigmaker.Fail } {
+    let t = sigmaker.trim(s)
+    if sigmaker.hex_digits(t) is .Some(digits) { return number(digits, 16, "invalid hex size '$s'")? }
+    number(t, 10, "invalid size '$s'")?
+}
+
+/// `parse_uint` with `what` in front of the reason.
+priv fn number(digits: str, radix: u64, what: str) -> u64 fails { sigmaker.Fail } {
+    sigmaker.parse_uint(digits, radix) catch { sigmaker.Fail { why } => fail sigmaker.Fail { why: "$what: $why" } }
+}
+
+priv fn parse_byte(s: str) -> u8 fails { sigmaker.Fail } {
+    let n = parse_u64_hex(s)?
+    if n > 0xFF { fail sigmaker.Fail { why: "byte value out of range (0..=0xFF): $s" } }
+    n.to_u8()
+}
+
+/// A decimal or `0x` number with a sign in front. The digits can carry a second sign.
+priv fn parse_signed(s: str) -> i64 fails { sigmaker.Fail } {
+    let t = sigmaker.trim(s)
+    let negative = t.starts_with("-")
+    if negative || t.starts_with("+") { t = sigmaker.trim(t[1..]) }
+    let hex = t.starts_with("0x") || t.starts_with("0X")
+    let digits: [u8] = if hex { t[2..] } else { t }
+    let radix: u64 = if hex { 16 } else { 10 }
+    let what = if hex { "invalid signed hex '$s'" } else { "invalid signed integer '$s'" }
+    if digits.is_empty() { fail sigmaker.Fail { why: "$what: cannot parse integer from empty string" } }
+    let below = digits[0] == '-'
+    if digits.len() > 1 && (below || digits[0] == '+') { digits = digits[1..] }
+    let most: u64 = if below { 0x8000_0000_0000_0000 } else { 0x7FFF_FFFF_FFFF_FFFF }
+    let n: u64 = 0
+    for c in digits {
+        let d = sigmaker.digit(c)
+        if d >= radix { fail sigmaker.Fail { why: "$what: invalid digit found in string" } }
+        if n > (most - d) / radix {
+            let size = if below { "small" } else { "large" }
+            fail sigmaker.Fail { why: "$what: number too $size to fit in target type" }
+        }
+        n = n * radix + d
+    }
+    let zero: u64 = 0
+    (if negative != below { zero.wrapping_sub(n) } else { n }).to_i64()
+}
+
+/// Why a parser refused its text.
+priv fn why<T>(r: Result<T, sigmaker.Fail>) -> Option<str> {
+    if r is .Err(e) { .Some(e.why.clone()) } else { .None }
+}
+
+priv fn byte() -> Kind { .Checked({ s => why(try parse_byte(s)) }) }
+
+priv fn hex() -> Kind { .Checked({ s => why(try parse_u64_hex(s)) }) }
+
+priv fn signed() -> Kind { .Checked({ s => why(try parse_signed(s)) }) }
+
+priv fn count() -> Kind { .Checked({ s => why(try sigmaker.parse_uint(s, 10)) }) }
+
+priv fn plain_choices(names: [str]) -> Vec<Choice> { [Choice { name: n.clone() } for n in names] }
+
+priv fn outputs() -> Vec<Choice> { plain_choices(["json", "jsonl", "text", "raw"]) }
+
+priv fn addr_modes() -> Vec<Choice> { plain_choices(["auto", "va", "rva", "offset"]) }
+
+priv fn archs() -> Vec<Choice> { plain_choices(["x64", "x86"]) }
+
+priv fn indexes() -> Vec<Choice> { plain_choices(["auto", "on", "off"]) }
+
+priv fn styles() -> Vec<Choice> {
+    [
+        Choice { name: "ida", help: "IDA spaced hex with '??' wildcards" },
+        Choice { name: "ida-short", alias: "ida2", help: "IDA spaced hex with single '?' wildcards" },
+        Choice { name: "code", help: "C escaped string + separate 'x'/'?' mask" },
+        Choice { name: "inline", help: "C inline byte array using --mask-byte (default 0xAE)" },
+    ]
+}
+
+priv fn criteria() -> Vec<Choice> {
+    [
+        Choice { name: "entry", help: "Shortest unique signature starting at the function entry point (byte-granularity)" },
+        Choice { name: "minimal", alias: "min", help: "Shortest unique signature (fewest wildcards on ties) at any instruction boundary inside the function" },
+        Choice { name: "full", help: "Full first-chunk function body signature" },
+    ]
+}
+
+priv fn mask_modes() -> Vec<Choice> {
+    [
+        Choice { name: "ex", help: "SigMakerEx rules with exact per-operand masking, plus jumps to detached function chunks and image-relative table offsets" },
+        Choice { name: "compat", help: "SigMakerEx parity (wildcards from first operand offset to end of filtered instruction)" },
+        Choice { name: "aggressive", help: "Like 'ex', plus wildcards all 32-bit register-relative displacements (extra update resilience)" },
+        Choice { name: "none", help: "No operand wildcarding (exact raw bytes)" },
+    ]
+}
+
+priv fn app() -> App {
+    App {
+        name: "sigmaker",
+        version: "0.1.0",
+        about: "Fast, standalone, agent-friendly binary signature generator based on SigMakerEx",
+        long_about: "Fast, standalone, agent-friendly CLI signature generator inspired by kweatherman/sigmakerex.\nSupports PE32/PE32+, ELF32/ELF64, Mach-O 32/64, and raw x86/x64 binaries.\nOutputs deterministic JSON by default so agents can batch 100+ queries in milliseconds.",
+        globals: [
+            Arg { name: "output", short: "o", kind: .Choice(outputs()), default: "json", help: "Output format (json envelope, streaming jsonl, human text, or raw signature line)" },
+            Arg { name: "pretty", help: "Pretty-print JSON output" },
+            Arg { name: "style", short: "s", kind: .Choice(styles()), default: "ida", help: "Signature formatting style (matches SigMakerEx options)" },
+            Arg { name: "mask-byte", kind: byte(), default: "0xAE", help: "Wildcard/mask byte for 'inline' style (hex, default 0xAE)" },
+            Arg { name: "code-wildcard", kind: byte(), default: "0xCC", help: "Placeholder byte emitted for wildcards in 'code' style (hex, default 0xCC)" },
+            Arg { name: "all-formats", help: "Include all signature styles (ida, ida_short, code, inline) in JSON output" },
+            Arg { name: "scope", kind: .Text, default: "all", help: "Uniqueness scan scope: 'all' (default, all mapped sections), 'exec' (executable only), or 'section:<name>'" },
+            Arg { name: "addr-mode", kind: .Choice(addr_modes()), default: "auto", help: "How to interpret bare numeric addresses (auto, va, rva, offset)" },
+            Arg { name: "image-base", kind: hex(), help: "Override image base address (hex, e.g. 0x140000000)" },
+            Arg { name: "raw", help: "Treat input file as a raw machine-code blob instead of PE/ELF/Mach-O" },
+            Arg { name: "arch", kind: .Choice(archs()), default: "x64", help: "Architecture when --raw is specified (x64 or x86)" },
+            Arg { name: "mapped", help: "Treat PE file as already mapped at virtual offsets (e.g. raw memory dump)" },
+            Arg { name: "index", kind: .Choice(indexes()), default: "auto", help: "Search acceleration index policy (auto, on, off)" },
+            Arg { name: "threads", kind: count(), default: "0", help: "Worker thread count (0 = all logical CPUs)" },
+            Arg { name: "verbose", short: "v", help: "Emit verbose diagnostics and timings to stderr" },
+        ],
+        commands: [
+            Command { name: "func", about: "Generate unique function signature(s) with optional xref fallback", args: [
+                binary("Path to binary (PE/ELF/Mach-O/raw)"),
+                items("targets", "Targets: VA, RVA, file offset, symbol name, 'addr:size', or 'name=addr[:size]'"),
+                file("targets-file", "Read targets from file ('-' for stdin; one per line or JSONL objects)"),
+                Arg { name: "all-exports", help: "Generate signatures for all executable exported symbols" },
+                Arg { name: "criteria", short: "c", kind: .Choice(criteria()), default: "entry", help: "Function signature selection criteria" },
+                Arg { name: "max-entry-bytes", kind: count(), default: "0", help: "Max entry-point signature bytes before falling back to xref (0 = unlimited)" },
+                Arg { name: "max-scan-refs", kind: count(), default: "0", help: "Max caller xrefs to inspect during xref fallback (0 = unlimited)" },
+                Arg { name: "no-xref", help: "Disable automatic xref fallback when function is not unique" },
+                xref_backward(),
+                xref_lea(),
+                min_bytes("Minimum trimmed signature byte length (SigMakerEx default: 5)"),
+                Arg { name: "max-func-bytes", kind: count(), default: "262144", help: "Max bytes to decode for a single function (safety cap)" },
+                mask_mode("Instruction operand masking mode"),
+            ] },
+            Command { name: "addr", about: "Generate unique signature(s) starting at exact address(es)", args: [
+                binary("Path to binary"),
+                items("targets", "Targets: VA, RVA, file offset, symbol name, or 'name=addr'"),
+                file("targets-file", "Read targets from file ('-' for stdin)"),
+                min_bytes("Minimum trimmed signature byte length (default: 5)"),
+                Arg { name: "max-bytes", kind: count(), default: "256", help: "Max bytes to expand when scanning (0 = up to function/section end)" },
+                mask_mode("Instruction operand masking mode"),
+            ] },
+            Command { name: "range", about: "Generate signature(s) for explicit address range(s) without requiring uniqueness", args: [
+                binary("Path to binary"),
+                items("ranges", "Ranges: 'start-end', 'start:len', or 'name=start-end' / 'name=start:len'"),
+                file("targets-file", "Read ranges from file ('-' for stdin)"),
+                min_bytes("Minimum range byte length (default: 5)"),
+                Arg { name: "check-unique", help: "Also check uniqueness of each generated range signature" },
+                Arg { name: "no-trim", help: "Do not trim trailing wildcard bytes" },
+                mask_mode("Instruction operand masking mode"),
+            ] },
+            Command { name: "xref", about: "Directly generate unique cross-reference signature(s) pointing to target address(es). Targets outside executable sections (x64 globals, IAT slots) match any RIP-relative operand", args: [
+                binary("Path to binary"),
+                items("targets", "Target addresses/symbols (or 'name=addr')"),
+                file("targets-file", "Read targets from file ('-' for stdin)"),
+                Arg { name: "max-scan-refs", kind: count(), default: "0", help: "Max caller xrefs to inspect (0 = unlimited)" },
+                xref_backward(),
+                xref_lea(),
+                min_bytes("Minimum trimmed signature byte length (default: 5)"),
+                mask_mode("Instruction operand masking mode"),
+            ] },
+            Command { name: "scan", about: "Scan binary for one or more IDA-style signatures (e.g. \"48 89 5C ?? 57\")", args: [
+                binary("Path to binary"),
+                items("patterns", "Patterns: '48 89 ?? 57', '48 89 ? 57', or 'name=48 89 ?? 57'"),
+                file("patterns-file", "Read patterns from file ('-' for stdin)"),
+                Arg { name: "limit", kind: count(), default: "100", help: "Maximum matches returned per pattern (0 = unlimited)" },
+                Arg { name: "count-only", help: "Only report match counts and uniqueness (omit match locations)" },
+                Arg { name: "resolve-xref", help: "Decode each match as an x86/x64 instruction and resolve relative branch/RIP target if present" },
+                Arg { name: "offset", kind: signed(), default: "0", hyphens: true, help: "Signed byte offset applied to each match VA (e.g. -0x10 or 0x5)" },
+            ] },
+            Command { name: "batch", about: "Execute mixed JSONL jobs (func/addr/range/xref/scan) in parallel in a single pass", args: [
+                binary("Path to binary"),
+                Arg { name: "input", short: "i", kind: .Path, default: "-", help: "Input JSONL file ('-' for stdin)" },
+                Arg { name: "criteria", short: "c", kind: .Choice(criteria()), default: "entry", help: "Default function criteria when omitted in a job" },
+                mask_mode("Default mask mode when omitted in a job"),
+                min_bytes("Default min bytes when omitted in a job"),
+            ] },
+            Command { name: "serve", about: "Persistent NDJSON query server over stdin/stdout (loads & indexes binary once)", args: [
+                binary("Path to binary"),
+                Arg { name: "ready", help: "Emit a single {\"ready\":true,...} line once loaded and indexed" },
+                Arg { name: "criteria", short: "c", kind: .Choice(criteria()), default: "entry", help: "Default function criteria when omitted in a request" },
+                mask_mode("Default mask mode when omitted in a request"),
+                min_bytes("Default min bytes when omitted in a request"),
+            ] },
+            Command { name: "info", about: "Print binary metadata (format, arch, image base, sections, counts)", args: [binary("Path to binary")] },
+            Command { name: "funcs", about: "List discovered functions (.pdata / symbols)", args: [
+                binary("Path to binary"),
+                Arg { name: "filter", kind: .Text, help: "Only include functions whose name contains this substring (case-insensitive)" },
+                Arg { name: "min-size", kind: count(), default: "0", help: "Minimum function byte size" },
+                Arg { name: "limit", kind: count(), default: "1000", help: "Maximum functions to output (0 = unlimited)" },
+                Arg { name: "named-only", help: "Only list functions that have a symbol/export name" },
+            ] },
+        ],
+    }
+}
+
+priv fn binary(help: str) -> Arg { Arg { name: "binary", kind: .Path, positional: true, help: help.clone() } }
+
+priv fn items(name: str, help: str) -> Arg {
+    Arg { name: name.clone(), kind: .Text, positional: true, many: true, help: help.clone() }
+}
+
+priv fn file(name: str, help: str) -> Arg { Arg { name: name.clone(), short: "f", kind: .Path, help: help.clone() } }
+
+priv fn min_bytes(help: str) -> Arg { Arg { name: "min-bytes", kind: count(), default: "5", help: help.clone() } }
+
+priv fn mask_mode(help: str) -> Arg {
+    Arg { name: "mask-mode", kind: .Choice(mask_modes()), default: "ex", help: help.clone() }
+}
+
+priv fn xref_backward() -> Arg {
+    Arg { name: "xref-backward", help: "Allow extending xref signatures backward before the branch if forward-only fails" }
+}
+
+priv fn xref_lea() -> Arg {
+    Arg { name: "xref-lea", help: "Also search RIP-relative LEA references if no call/jmp xref yields a unique sig" }
+}

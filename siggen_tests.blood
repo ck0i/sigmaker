@@ -1,0 +1,218 @@
+namespace sigmaker
+
+const PE_BASE: u64 = 0x1_4000_0000
+
+struct TestSection {
+    name: str
+    rva: u32
+    vsize: u32
+    flags: u32
+    data: Vec<u8>
+}
+
+priv fn put(mut out: Vec<u8>, at: u64, bytes: [u8]) { out.copy_from_slice(at, bytes, 0, bytes.len()) }
+
+/// A minimal PE32+ whose first `pdata_size` bytes at RVA 0x2000 are unwind records.
+priv fn pe64(sections: Vec<TestSection>, pdata_size: u32) -> Vec<u8> {
+    let f = std.Vec.zeroed_u8(0x400)
+    put(mut f, 0, b"MZ")
+    f.put_u32_le(0x3C, 0x80)
+    put(mut f, 0x80, b"PE\0\0")
+    f.put_u16_le(0x84, 0x8664)
+    f.put_u16_le(0x86, sections.len().to_u16())
+    f.put_u16_le(0x94, 0xF0)
+    let opt: u64 = 0x98
+    f.put_u16_le(opt, 0x20B)
+    f.put_u64_le(opt + 24, PE_BASE)
+    f.put_u32_le(opt + 56, 0x10_0000)
+    f.put_u32_le(opt + 108, 16)
+    f.put_u32_le(opt + 136, 0x2000)
+    f.put_u32_le(opt + 140, pdata_size)
+    for i in 0..sections.len() {
+        let s = sections[i]
+        let header = opt + 0xF0 + i * 40
+        let raw = f.len().to_u32()
+        put(mut f, header, s.name)
+        f.put_u32_le(header + 8, s.vsize)
+        f.put_u32_le(header + 12, s.rva)
+        f.put_u32_le(header + 16, s.data.len().to_u32())
+        f.put_u32_le(header + 20, raw)
+        f.put_u32_le(header + 36, s.flags)
+        f.push_bytes(s.data)
+    }
+    f
+}
+
+priv fn run_lines(bin: binary.Binary, filtered: bool, lines: str) -> Vec<JobResult> needs { std.tasks.Tasks } fails { Fail } {
+    let q = Session { funcs: Functions.build(bin), engine: engine(bin, filtered)?, bin }
+    q.run(parse_lines(lines, .Func, true)?, JobDefaults {})
+}
+
+priv fn sig_of(r: JobResult) -> Generated fails { Fail } {
+    match r.body {
+        .Sig(g) => g.clone(),
+        .Failed { why, .. } => fail Fail { why: why.clone() },
+        .Scan(_) => fail Fail { why: "a scan" },
+    }
+}
+
+/// Unwind record as `.pdata` holds it.
+priv fn record(mut out: Vec<u8>, at: u64, begin: u32, end: u32, unwind: u32) {
+    out.put_u32_le(at, begin)
+    out.put_u32_le(at + 4, end)
+    out.put_u32_le(at + 8, unwind)
+}
+
+test "a split function, image-relative operands and loader-zeroed memory" {
+    // A cold chunk at 0x1020 with chained unwind info sits right in front of its entry at 0x1040.
+    let text: Vec<u8> = Vec.filled(0x200, 0xCC)
+    put(mut text, 0x20, b"\xB9\x44\x33\x22\x11\xC3")
+    // jne cold; movzx edx, [rax+r9+0x3010]; mov eax, [rcx+rax*8+0x500]; mov rax, [rip -> 0x3020]; ret
+    put(mut text, 0x40, b"\x0F\x85\xDA\xFF\xFF\xFF\x42\x0F\xB6\x94\x08\x10\x30\x00\x00")
+    put(mut text, 0x4F, b"\x8B\x84\xC1\x00\x05\x00\x00\x48\x8B\x05\xC3\x1F\x00\x00\xC3")
+    let rdata = std.Vec.zeroed_u8(0x100)
+    record(mut rdata, 0, 0x1020, 0x1040, 0x2040)
+    record(mut rdata, 12, 0x1040, 0x105E, 0x2060)
+    rdata[0x40] = 0x21
+    record(mut rdata, 0x44, 0x1040, 0x105E, 0x2060)
+    rdata[0x60] = 0x01
+    let image = pe64([
+        TestSection { name: ".text", rva: 0x1000, vsize: 0x200, flags: 0x6000_0020, data: text },
+        TestSection { name: ".rdata", rva: 0x2000, vsize: 0x100, flags: 0xC000_0040, data: rdata },
+        TestSection { name: ".data", rva: 0x3000, vsize: 0x1000, flags: 0xC000_0040, data: b"\x99\x98\x97\x96\x95\x94\x00\x00" },
+    ], 24)
+    let bin = binary.load("test.exe", image, LoadOptions {})?
+    let func = Functions.build(bin).at(PE_BASE + 0x1022)
+    assert func is .Some(f) && f.start == PE_BASE + 0x1040 && f.end == PE_BASE + 0x105E
+
+    provide { std.tasks.PoolTasks } {
+        let res = run_lines(bin, true, """
+            {"op":"func","target":"rva:0x1022","criteria":"full"}
+            {"op":"func","target":"rva:0x1040","criteria":"full","mask_mode":"compat"}
+            {"id":7,"op":"xref","target":"rva:0x3020"}
+            {"op":"range","target":"rva:0x1056-rva:0x105D"}
+            {"op":"scan","pattern":"96 95 94 00 00 00 00 00"}
+            {"op":"scan","pattern":"96 95 94 00 00 00 00 01"}
+            """)?
+        // The cold jump and the image-relative table are volatile, the plain array offset isn't.
+        assert sig_of(res[0])?.sig.pattern().ida(true) == "0F 85 ? ? ? ? 42 0F B6 94 08 ? ? ? ? 8B 84 C1 00 05 00 00 48 8B 05 ? ? ? ? C3"
+        assert sig_of(res[1])?.sig.pattern().ida(true) == "0F 85 DA FF FF FF 42 0F B6 94 08 10 30 00 00 8B 84 C1 00 05 00 00 48 8B 05 ? ? ? ? C3"
+        let xref = sig_of(res[2])?.xref
+        assert xref is .Some(x) && x.from.kind is .Mem && x.from.from == PE_BASE + 0x1056 && x.from.insn_len == 7 && x.from.disp_at == 3
+        assert res[2].id == .Some(.Number("7"))
+        assert sig_of(res[3])?.sig.bytes.len() == 3
+        // Matches may run from file data into memory that the loader zeroes.
+        assert res[4].body is .Scan(s) && s.count == 1 && (s.matches is .Some(m) && m[0].va == PE_BASE + 0x3003)
+        assert res[5].body is .Scan(s) && s.count == 0
+    }
+}
+
+priv fn raw_code(code: [u8], base: u64) -> binary.Binary fails { Fail } {
+    binary.load("test.bin", code, LoadOptions { raw: true, image_base: .Some(base) })?
+}
+
+test "a prefixed branch counts as a reference" {
+    // bnd call to +0x40, after a ret so the decoder can synchronize
+    let code: Vec<u8> = Vec.filled(0x80, 0xCC)
+    put(mut code, 0x10, b"\xC3\xF2\xE8\x29\x00\x00\x00")
+    let bin = raw_code(code, PE_BASE)?
+    provide { std.tasks.PoolTasks } {
+        let refs = RawXrefs.find(bin, [PE_BASE + 0x40], .Cond)
+        let hit = refs.to(PE_BASE + 0x40)[0].verify(bin, Functions.build(bin))
+        assert hit is .Some(x) && x.from == PE_BASE + 0x11 && x.insn_len == 6 && x.disp_at == 2
+    }
+}
+
+/// `add` at `at`: opcode and the rel32 that reaches `to`.
+priv fn branch(mut code: Vec<u8>, at: u64, opcode: u8, to: u64) {
+    code[at] = opcode
+    code.put_u32_le(at + 1, to.wrapping_sub(at + 5).to_u32())
+}
+
+test "every criterion, the xref fallback and an opcode inside an immediate" {
+    let base: u64 = 0x1_4000_1000
+    let code: Vec<u8> = Vec.filled(0x400, 0xCC)
+    // The prologue appears twice, so an entry signature has to go past it.
+    let prologue: Vec<u8> = b"\x48\x89\x5C\x24\x08\x48\x89\x74\x24\x10\x57"
+    put(mut code, 0x200, prologue)
+    put(mut code, 0, prologue)
+    put(mut code, 0x0B, b"\xB8\xEF\xBE\x37\x13\x5F\xC3")
+    // Two identical functions that only their callers can tell apart.
+    for at in [0x40u64, 0x60] { put(mut code, at, b"\x33\xC0\xB8\x42\x00\x00\x00\xC3") }
+    branch(mut code, 0x80, 0xE8, 0x40)
+    put(mut code, 0x85, b"\xB9\xAA\xBB\xCC\xDD\xC3")
+    // mov rax, imm64 whose immediate looks like a call to the second one
+    put(mut code, 0xB0, b"\x48\xB8")
+    branch(mut code, 0xB2, 0xE8, 0x60)
+    put(mut code, 0xB7, b"\x11\x22\x33\xC3")
+    put(mut code, 0x100, b"\xBA\xBE\xBA\xFE\xCA")
+    branch(mut code, 0x105, 0xE9, 0x60)
+
+    let bin = raw_code(code, base)?
+    provide { std.tasks.PoolTasks } {
+        let funcs = Functions.build(bin)
+        let refs = RawXrefs.find(bin, [base + 0x40, base + 0x60], .Cond)
+        for (target, caller) in [(0x40u64, 0x80u64), (0x60, 0x105)] {
+            let from: Vec<u64> = []
+            for raw in refs.to(base + target) {
+                if raw.verify(bin, funcs) is .Some(x) { from.push(x.from - base) }
+            }
+            assert from == [caller]
+        }
+
+        let res = run_lines(bin, false, """
+            {"op":"func","target":"0x140001000","criteria":"entry"}
+            {"op":"func","target":"0x140001000","criteria":"minimal"}
+            {"op":"func","target":"0x140001000","criteria":"full"}
+            {"op":"func","target":"0x140001040","criteria":"entry"}
+            {"op":"func","target":"0x140001040","no_xref":true}
+            {"op":"range","target":"0x140001000:0x0B","check_unique":true}
+            """)?
+        assert sig_of(res[0])?.sig.bytes.len() == 12
+        assert sig_of(res[1])?.sig.pattern().ida(false) == "B8 EF BE 37 13" && sig_of(res[1])?.offset == 0x0B
+        assert sig_of(res[2])?.sig.bytes.len() == 18
+        assert sig_of(res[3])?.kind is .FunctionXref && sig_of(res[3])?.va == base + 0x80
+        assert res[4].body is .Failed { why, .. } && why == "function body is not unique; fell back to xref (xref fallback disabled by --no-xref)"
+        assert sig_of(res[5])?.matches == .Some(2)
+        // Every signature claimed unique matches exactly once, at the address it reports.
+        for i in 0..4 {
+            let g = sig_of(res[i])?
+            assert naive(code, g.sig.pattern()) == [g.va - base]
+        }
+    }
+}
+
+test "the shortest unique end agrees with a naive search" {
+    // Code built from few instruction shapes, so prefixes collide a lot before they turn unique.
+    let shapes: Vec<Vec<u8>> = [
+        b"\x48\x89\x5C\x24\x08", b"\x57", b"\x33\xC0", b"\xE8\x10\x20\x00\x00", b"\x84\xC0", b"\x48\x8B\x0D\x11\x11\x00\x00",
+        b"\x8B\xD8", b"\xB8\x01\x00\x00\x00", b"\xC3",
+    ]
+    let noise = Noise { state: 0xD1B5_4A32_D192_ED03 }
+    for (size, rounds) in [(20_000u64, 60u64), (5 * 1024 * 1024, 12)] {
+        let code: Vec<u8> = Vec.with_capacity(size + 8)
+        let starts: Vec<u64> = []
+        while code.len() < size {
+            starts.push(code.len())
+            code.push_bytes(shapes[noise.next() % shapes.len()])
+        }
+        let bin = raw_code(code, PE_BASE)?
+        provide { std.tasks.PoolTasks } {
+            let filtered = engine(bin, true)?
+            let linear = engine(bin, false)?
+            for i in 0..rounds {
+                let va = PE_BASE + starts[noise.next() % starts.len()]
+                let s = Stream.decode(bin, Functions {}, va, 96, .None, .Ex, false)?
+                for bytewise in [false, true] {
+                    let ends = Ends { min_len: [1u64, 5, 9][i % 3], bytewise }
+                    let got = filtered.shortest_unique(s, 0, ends)
+                    assert got == linear.shortest_unique(s, 0, ends)
+                    if size > 20_000 { continue }
+                    let want = ends.next(s, 0, 0)
+                    while want is .Some(end) && naive(code, s.pattern(0, end)).len() > 1 { want = ends.next(s, 0, end + 1) }
+                    assert got == want
+                }
+            }
+        }
+    }
+}

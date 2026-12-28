@@ -1,0 +1,85 @@
+namespace sigmaker
+
+@derive(Copy)
+pub struct Noise { state: u64 }
+
+pub fn Noise.next(mut n: Noise) -> u64 {
+    n.state ^= n.state << 13
+    n.state ^= n.state >> 7
+    n.state ^= n.state << 17
+    n.state
+}
+
+priv fn raw_binary(data: [u8], base: u64) -> binary.Binary fails { Fail } {
+    binary.load("test.bin", data, LoadOptions { raw: true, image_base: .Some(base) })?
+}
+
+priv fn engine(bin: binary.Binary, filtered: bool) -> Engine needs { std.tasks.Tasks } fails { Fail } {
+    let e = Engine.new(bin, "all")?
+    if filtered { e.filter = .Some(Filter.build(e)) }
+    e
+}
+
+/// Match positions, found the slow way.
+priv fn naive(data: [u8], p: Pattern) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for at in 0..data.len() + 1 - p.bytes.len() {
+        let i: u64 = 0
+        while i < p.bytes.len() && (data[at + i] ^ p.bytes[i]) & p.mask[i] == 0 { i += 1 }
+        if i == p.bytes.len() { out.push(at) }
+    }
+    out
+}
+
+test "scans agree with a naive search, with and without the filter" {
+    // An unaligned length stresses block and SIMD tails.
+    let len: u64 = 400 * 1024 + 19
+    let noise = Noise { state: 0x9E37_79B9_7F4A_7C15 }
+    let data = std.Vec.zeroed_u8(len)
+    // A small alphabet so patterns repeat, then a run of zeros, then noise.
+    for i in 0..300 * 1024 { data[i] = (noise.next() & 0x3F).to_u8() }
+    for i in 380 * 1024..len { data[i] = noise.next().to_u8() }
+    let tail: Vec<u8> = b"\xDE\xAD\xBE\xEF\x77\x88"
+    for i in 0..tail.len() { data[len - tail.len() + i] = tail[i] }
+
+    let patterns = [Sig.parse(s)? for s in ["DE AD BE EF 77 88", "DE ? ? ? 77 88", "00 00 00 00 00", "88", "77 88", "? ? ?"]]
+    for _ in 0..80 {
+        // Up to 100 bytes, so some reach past what the filter looks at and across blocks.
+        let size = noise.next() % 100 + 1
+        let at = noise.next() % (len - size)
+        let sig = Sig {}
+        for i in 0..size { sig.push(data[at + i], noise.next() & 7 != 0) }
+        patterns.push(sig)
+    }
+
+    provide { std.tasks.PoolTasks } {
+        let bin = raw_binary(data, 0x1_0000)?
+        let engines = [engine(bin, true)?, engine(bin, false)?]
+        for sig in patterns {
+            let want = naive(data, sig.pattern())
+            for e in engines {
+                let all = e.scan(sig.pattern(), 0, true)
+                assert all.count == want.len() && [h.offset for h in all.hits] == want
+                let some = e.scan(sig.pattern(), 3, true)
+                assert some.truncated == (want.len() > 3) && some.count == std.num.min(want.len(), 3)
+                assert [h.offset for h in some.hits] == want[..some.count].to_vec()
+            }
+        }
+    }
+}
+
+test "a limited scan returns the first matches in address order" {
+    // Large enough for the parallel path, with the later spans much denser than the first.
+    let data = std.Vec.zeroed_u8(9 * 1024 * 1024)
+    let want = [i * 100_000 for i in 0u64..40]
+    for i in 0u64..250_000 { want.push(5_000_000 + i * 16) }
+    for at in want { data.put_u32_le(at, 0xEFBE_ADDE) }
+    provide { std.tasks.PoolTasks } {
+        let e = engine(raw_binary(data, 0)?, false)?
+        let sig = Sig.parse("DE AD BE EF")?
+        for _ in 0..8 {
+            let found = e.scan(sig.pattern(), 50, true)
+            assert found.truncated && [h.offset for h in found.hits] == want[..50].to_vec()
+        }
+    }
+}

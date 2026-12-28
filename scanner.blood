@@ -1,0 +1,470 @@
+/// Searches the scanned sections for signatures.
+namespace sigmaker
+
+/// Start positions covered by one filter bit.
+const BLOCK: u64 = 1024
+/// Only the first `REACH` pattern bytes are looked up in the filter.
+const REACH: u64 = 64
+const CLASSES: u64 = 4096
+/// 512 blocks fill one cache line of a class row.
+const LINE_WORDS: u64 = 8
+const LINE_BYTES: u64 = LINE_WORDS * 64 * BLOCK
+const MAX_ROW_WORDS: u64 = 8 * LINE_WORDS
+const MAX_ROWS: u64 = 16
+
+@derive(Copy)
+pub struct Region {
+    /// Index in the binary's sections.
+    pub section: u64
+    pub va: u64
+    pub file_offset: u64
+    pub data: [u8]
+    /// Bytes the loader zero-fills right after `data`.
+    zero_tail: u64
+    /// Start in the engine's flat position space, `BLOCK`-aligned so no filter block spans two regions.
+    base: u64
+}
+
+@derive(Copy)
+pub struct Hit {
+    /// Index in the engine's regions.
+    pub index: u64
+    pub offset: u64
+}
+
+pub struct Found {
+    pub count: u64 = 0
+    pub hits: Vec<Hit> = []
+    pub truncated: bool = false
+}
+
+/// Leading pattern bytes matched by memory at `offset`, running on into the zero tail.
+priv fn Region.match_len(r: Region, offset: u64, p: Pattern) -> u64 {
+    let tail = r.data[offset..]
+    let n = p.match_len(tail)
+    if n < tail.len() { return n }
+    let end = std.num.min(p.bytes.len(), n.saturating_add(r.zero_tail))
+    while n < end && p.bytes[n] & p.mask[n] == 0 { n += 1 }
+    n
+}
+
+priv fn div_up(a: u64, b: u64) -> u64 { a / b + (if a % b == 0 { 0 } else { 1 }) }
+
+// A Bloom-style block filter. Bit (class, block) is set when a 3-byte gram hashing to that class
+// starts anywhere a match beginning in the block could cover it, so ANDing the rows of a pattern's
+// concrete grams leaves only the blocks worth scanning. False positives just cost a scan of 1 KB,
+// false negatives can't happen.
+//
+// Call and jmp opcodes also get a gram that skips their rel32. Xref signatures all start with a
+// wildcarded one, and without it many of them would be left with a single, common gram.
+//
+// This is half a byte per input byte. A positional index takes 5+ bytes per input byte, and
+// building and freeing that dwarfs the queries of a one-shot run.
+//
+// The table is split into slabs, one row per class in each. Longer rows mean fewer cache and TLB
+// misses per query, but a slab is also the unit of parallel building, because threads that share
+// its pages spend their time contending on page faults. So rows only grow once there are enough
+// slabs to go around.
+pub struct Filter {
+    /// Little-endian words. Bytes come zeroed from the OS without touching the pages first.
+    bits: Vec<u8>
+    row_words: u64
+    pub build_ns: u64
+}
+
+@inline(always)
+priv fn gram_class(gram: u32) -> u64 { (gram.wrapping_mul(0x9E37_79B1) >> 20).to_u64() }
+
+/// Class of `[opcode][rel32][x][y]`. `at + 7` must be in bounds.
+@inline(always)
+priv fn rel32_class(d: [u8], at: u64) -> u64 {
+    gram_class(d[at].to_u32() | d[at + 5].to_u32() << 8 | d[at + 6].to_u32() << 16)
+}
+
+pub fn Filter.build(e: Engine) -> Filter needs { std.tasks.Tasks } {
+    let t0 = std.perf.now_ns()
+    let row_words = std.num.clamp(div_up(e.total, LINE_BYTES) / 32 * LINE_WORDS, LINE_WORDS, MAX_ROW_WORDS)
+    let slab_bytes = row_words * 64 * BLOCK
+    let slab_len = CLASSES * row_words * 8
+    let bits = std.Vec.zeroed_u8(div_up(e.total, slab_bytes) * slab_len)
+    std.tasks.par_for_chunks_mut(mut bits.view_of_mut(), slab_len) { i, mut slab =>
+        // One 64-block column at a time, because a column fits in L1 and a slab doesn't.
+        for word in 0..row_words {
+            let column: [u64; 4096] = [0; 4096]
+            let first = i * slab_bytes + word * 64 * BLOCK
+            fill_column(e.regions, first, first + 64 * BLOCK, mut column)
+            for class in 0..CLASSES { slab.store_u64_le_slice((class * row_words + word) * 8, column[class]) }
+        }
+    }
+    Filter { bits, row_words, build_ns: std.perf.now_ns() - t0 }
+}
+
+@overflow(wrap)
+priv fn fill_column(regions: Vec<Region>, from: u64, to: u64, mut column: [u64; 4096]) {
+    for r in regions {
+        let start = from.saturating_sub(r.base)
+        while start < r.data.len() && r.base + start < to {
+            let bit = 1u64 << ((r.base + start) / BLOCK % 64)
+            let d = r.data[start..std.num.min(start + BLOCK + REACH, r.data.len())]
+            let at: u64 = 0
+            while at + 4 <= d.len() {
+                let w = d.load_u32_le(at)
+                column[gram_class(w & 0xFF_FFFF)] |= bit
+                if w & 0xFE == 0xE8 && at + 7 <= d.len() { column[rel32_class(d, at)] |= bit }
+                at += 1
+            }
+            if at + 3 == d.len() {
+                column[gram_class(d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16)] |= bit
+            }
+            start += BLOCK
+        }
+    }
+}
+
+/// Classes of a pattern's concrete grams.
+struct Rows {
+    class: [u64; 16]
+    len: u64
+}
+
+/// Later grams are preferred, because those are what the previous, shorter candidate didn't have yet.
+priv fn rows_of(p: Pattern) -> Rows {
+    let reach = std.num.min(p.bytes.len(), REACH)
+    let b = p.bytes[..reach]
+    let m = p.mask[..reach]
+    let rows = Rows { class: [0; 16], len: 0 }
+    let at: u64 = 0
+    while at + 3 <= reach {
+        if m[at] != 0 && m[at + 1] != 0 && m[at + 2] != 0 {
+            rows.class[rows.len % MAX_ROWS] = gram_class(b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16)
+            rows.len += 1
+        } else if b[at] & 0xFE == 0xE8 && m[at] != 0 && m[at + 1] == 0 && at + 7 <= reach && m[at + 5] != 0 && m[at + 6] != 0 {
+            rows.class[rows.len % MAX_ROWS] = rel32_class(b, at)
+            rows.len += 1
+        }
+        at += 1
+    }
+    rows.len = std.num.min(rows.len, MAX_ROWS)
+    rows
+}
+
+/// Calls `scan` with every block-sized part of `[from, to)` that may hold a match start, until it
+/// answers `false`.
+priv fn Filter.visit(f: Filter, rows: Rows, from: u64, to: u64, scan: (u64, u64) -> bool) -> bool {
+    let row_len = f.row_words * 8
+    let slab_bytes = f.row_words * 64 * BLOCK
+    let i = from / slab_bytes
+    while i * slab_bytes < to {
+        let slab = f.bits[i * CLASSES * row_len..(i + 1) * CLASSES * row_len]
+        let live: [u64; 64] = [std.u64.MAX; 64]
+        for k in 0..rows.len {
+            let row = slab[rows.class[k] * row_len..(rows.class[k] + 1) * row_len]
+            for w in 0..std.num.min(f.row_words, MAX_ROW_WORDS) { live[w] &= row.load_u64_le(w * 8) }
+        }
+        for w in 0..std.num.min(f.row_words, MAX_ROW_WORDS) {
+            let word = live[w]
+            while word != 0 {
+                let start = i * slab_bytes + (w * 64 + word.trailing_zeros()) * BLOCK
+                word &= word - 1
+                let lo = std.num.max(start, from)
+                let hi = std.num.min(start + BLOCK, to)
+                if lo < hi && !scan(lo, hi) { return false }
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+pub struct Engine {
+    pub regions: Vec<Region>
+    /// Speeds up every search once it is there, results are the same without it.
+    pub filter: Option<Filter> = .None
+    /// End of the flat position space.
+    total: u64 = 0
+    pub scan_bytes: u64 = 0
+}
+
+pub fn Engine.new(bin: binary.Binary, scope: str) -> Engine fails { Fail } {
+    let e = Engine { regions: [] }
+    for i in bin.scan_sections(scope)? {
+        let s = bin.sections[i]
+        let data = bin.section_bytes(s)
+        let base = div_up(e.total, BLOCK) * BLOCK
+        e.total = base + data.len()
+        e.scan_bytes += data.len()
+        e.regions.push(Region {
+            section: i, va: s.va, file_offset: s.file_offset, data, zero_tail: s.vsize.saturating_sub(data.len()), base,
+        })
+    }
+    e
+}
+
+/// Whether a filter pays off when roughly `queries` whole-binary passes are coming.
+pub fn Engine.wants_filter(e: Engine, index: IndexMode, queries: u64) -> bool {
+    match index {
+        .Off => false,
+        .On => true,
+        // Building costs about as much as two linear passes.
+        .Auto => e.scan_bytes >= 256 * 1024 && queries >= 3,
+    }
+}
+
+/// Flat position of `va`, or `.None` when it isn't backed by scanned file data.
+pub fn Engine.position_of(e: Engine, va: u64) -> Option<u64> {
+    for r in e.regions {
+        if va >= r.va && va - r.va < r.data.len() { return .Some(r.base + (va - r.va)) }
+    }
+    .None
+}
+
+priv fn Engine.locate(e: Engine, pos: u64) -> Hit {
+    let index = e.regions.view_of().partition_point { r => r.base <= pos } - 1
+    Hit { index, offset: pos - e.regions[index].base }
+}
+
+/// Calls `on_match` with the matches that start in `[from, to)`, in ascending order, until it
+/// answers `false`. Matches that need the zero tail are not reported here.
+priv fn Engine.visit(e: Engine, p: Pattern, from: u64, to: u64, on_match: u64 -> bool) -> bool {
+    let anchors = pick_anchors(p)
+    if e.filter is .Some(f) {
+        let rows = rows_of(p)
+        if rows.len > 0 { return f.visit(rows, from, to) { lo, hi => e.scan_span(p, anchors, lo, hi, on_match) } }
+    }
+    e.scan_span(p, anchors, from, to, on_match)
+}
+
+priv fn Engine.scan_span(e: Engine, p: Pattern, anchors: Option<(u64, u64)>, from: u64, to: u64, on_match: u64 -> bool) -> bool {
+    let k = e.regions.view_of().partition_point { r => r.base + r.data.len() <= from }
+    while k < e.regions.len() && e.regions[k].base < to {
+        let r = e.regions[k]
+        k += 1
+        let lo = from.saturating_sub(r.base)
+        let hi = std.num.min(to - r.base, (r.data.len() + 1).saturating_sub(p.bytes.len()))
+        if lo >= hi { continue }
+        let more = if anchors is .Some(a) {
+            let col_a = r.data[lo + a.0..hi + a.0]
+            let col_b = r.data[lo + a.1..hi + a.1]
+            each_pair(col_a, p.bytes[a.0], col_b, p.bytes[a.1]) { i =>
+                p.match_len(r.data[lo + i..]) < p.bytes.len() || on_match(r.base + lo + i)
+            }
+        } else {
+            let i = lo
+            while i < hi && on_match(r.base + i) { i += 1 }
+            i == hi
+        }
+        if !more { return false }
+    }
+    true
+}
+
+/// Offsets of the two rarest concrete bytes (the same one twice if there is only one).
+priv fn pick_anchors(p: Pattern) -> Option<(u64, u64)> {
+    let a: Option<u64> = .None
+    let b: Option<u64> = .None
+    let wa: u16 = std.u16.MAX
+    let wb: u16 = std.u16.MAX
+    for i in 0..p.bytes.len() {
+        if p.mask[i] == 0 { continue }
+        let w = BYTE_WEIGHT[p.bytes[i].to_u64()]
+        if w < wa {
+            b = a
+            wb = wa
+            a = .Some(i)
+            wa = w
+        } else if w < wb {
+            b = .Some(i)
+            wb = w
+        }
+    }
+    let .Some(first) = a else { return .None }
+    .Some((first, b ?? first))
+}
+
+/// Calls `f` with every `i` where `a[i] == x && b[i] == y`, in ascending order, until it answers `false`.
+priv fn each_pair(a: [u8], x: u8, b: [u8], y: u8, f: u64 -> bool) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    let vx = splat(x)
+    let vy = splat(y)
+    let i: u64 = 0
+    while i + 64 <= n {
+        let lo = (std.simd.u8x32.load_slice(a, i) == vx) & (std.simd.u8x32.load_slice(b, i) == vy)
+        let hi = (std.simd.u8x32.load_slice(a, i + 32) == vx) & (std.simd.u8x32.load_slice(b, i + 32) == vy)
+        let m = lo.bitmask().to_u64() | hi.bitmask().to_u64() << 32
+        while m != 0 {
+            if !f(i + m.trailing_zeros()) { return false }
+            m &= m - 1
+        }
+        i += 64
+    }
+    while i < n {
+        if a[i] == x && b[i] == y && !f(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// The smallest allowed end such that `stream[start..end]` matches nowhere but at its own address.
+///
+/// Every collision found tells exactly how many bytes it shares with the stream, so the candidate
+/// jumps straight past it. Anything matching the longer candidate also matched the shorter one,
+/// which means positions already walked never need a second look and the whole search is a single
+/// pass. The result is the maximum over all positions, so splitting the pass across threads doesn't
+/// change it.
+pub fn Engine.shortest_unique(e: Engine, s: Stream, start: u64, ends: Ends) -> Option<u64> needs { std.tasks.Tasks } {
+    let .Some(first) = ends.next(s, start, start) else { return .None }
+    // A collision with a longer end rules out all shorter ones too, so start at the first end the
+    // filter can work with. Only if that one is already unique do the shorter ones need the slow pass.
+    let seed = first
+    while e.filter is .Some(_) && !e.filterable(s.pattern(start, seed)) {
+        let .Some(next) = ends.next(s, start, seed + 1) else { return e.unique_from(s, start, first, ends) }
+        seed = next
+    }
+    let end = e.unique_from(s, start, seed, ends)
+    if seed == first || end != .Some(seed) { return end }
+    let shorter = e.unique_from(s, start, first, Ends { cap: std.num.min(ends.cap, seed - 1), ..ends })
+    .Some(shorter ?? seed)
+}
+
+priv fn Engine.filterable(e: Engine, p: Pattern) -> bool { e.filter is .Some(_) && rows_of(p).len > 0 }
+
+/// Stands for "no allowed end is long enough" in the shared end.
+const NO_END: u64 = std.u64.MAX
+
+/// `shortest_unique`, knowing that no end before `first` is allowed or unique.
+priv fn Engine.unique_from(e: Engine, s: Stream, start: u64, first: u64, ends: Ends) -> Option<u64> needs { std.tasks.Tasks } {
+    let .Some(home) = e.position_of(s.va.wrapping_add(start)) else { return .None }
+    let end: Atomic<u64> = Atomic.new(first)
+    if e.total >= 2 * SPAN && !e.filterable(s.pattern(start, first)) {
+        std.tasks.par_for(e.spans()) { from => e.walk(s, start, ends, home, from, std.num.min(from + SPAN, e.total), end) }
+    } else {
+        e.walk(s, start, ends, home, 0, e.total, end)
+    }
+
+    // Windows that begin in file data but finish in (or start at) the zero tail.
+    let rest = s.pattern(start, s.len())
+    for r in e.regions {
+        if r.zero_tail == 0 { continue }
+        let back: u64 = 0
+        while back <= r.data.len() && back < end.load(.Relaxed).saturating_sub(start) && end.load(.Relaxed) != NO_END {
+            let offset = r.data.len() - back
+            if r.base + offset != home { raise(end, s, start, ends, r.match_len(offset, rest)) }
+            back += 1
+        }
+    }
+    let last = end.into_inner()
+    if last == NO_END { .None } else { .Some(last) }
+}
+
+/// Grows the shared `end` until the stream matches nowhere in `[from, to)` but at `home`.
+priv fn Engine.walk(e: Engine, s: Stream, start: u64, ends: Ends, home: u64, from: u64, to: u64, end: Atomic<u64>) {
+    let at = from
+    while at < to {
+        let now = end.load(.Relaxed)
+        if now == NO_END { return }
+        let hit = NO_END
+        if e.visit(s.pattern(start, now), at, to, { pos =>
+            if pos != home { hit = pos }
+            pos == home
+        }) { return }
+        let h = e.locate(hit)
+        raise(end, s, start, ends, e.regions[h.index].match_len(h.offset, s.pattern(start, s.len())))
+        at = hit + 1
+    }
+}
+
+/// Another address shares `shared` bytes with the stream, so the signature has to go past them.
+priv fn raise(end: Atomic<u64>, s: Stream, start: u64, ends: Ends, shared: u64) {
+    let want = ends.next(s, start, start + shared + 1) ?? NO_END
+    let now = end.load(.Relaxed)
+    while now < want {
+        let (seen, done) = end.compare_exchange(now, want, .Relaxed, .Relaxed)
+        if done { return }
+        now = seen
+    }
+}
+
+/// Starts of the `SPAN`-sized pieces of the position space.
+priv fn Engine.spans(e: Engine) -> Vec<u64> { [i * SPAN for i in 0..div_up(e.total, SPAN)] }
+
+/// Finds the first `limit` matches (0 = all) in address order. The count stops at `limit` too.
+pub fn Engine.scan(e: Engine, p: Pattern, limit: u64, collect: bool) -> Found needs { std.tasks.Tasks } {
+    if p.bytes.is_empty() { return Found {} }
+    let want = if limit == 0 { std.u64.MAX } else { limit.saturating_add(1) }
+    let count: u64 = 0
+    let hits: Vec<u64> = []
+
+    // Spans run in ordered batches and each stops only on its own hits, so which matches come back
+    // under a limit never depends on thread timing.
+    let spans = e.spans()
+    let batch = std.tasks.Tasks.width()
+    let first: u64 = 0
+    while first < spans.len() && count < want {
+        let part = spans[first..std.num.min(first + batch, spans.len())]
+        first += batch
+        let found = std.tasks.par_map_dynamic(part, 1) { from => e.scan_part(p, from, want, collect) }
+        for f in found {
+            count += f.0
+            hits.append_copy(f.1)
+        }
+    }
+
+    if count < want {
+        let zeros = true
+        for i in 0..p.bytes.len() { zeros = zeros && p.bytes[i] & p.mask[i] == 0 }
+        for r in e.regions {
+            if r.zero_tail == 0 { continue }
+            for back in 1..std.num.min(p.bytes.len(), r.data.len() + 1) {
+                let offset = r.data.len() - back
+                if r.match_len(offset, p) < p.bytes.len() { continue }
+                count += 1
+                if collect { hits.push(r.base + offset) }
+            }
+            // Starts inside the tail have no file offset, so they only contribute to the count.
+            if zeros && r.zero_tail >= p.bytes.len() { count = count.saturating_add(r.zero_tail - p.bytes.len() + 1) }
+        }
+        hits.sort()
+    }
+
+    let truncated = count >= want
+    if truncated {
+        count = limit
+        hits.truncate(limit)
+    }
+    Found { count, hits: [e.locate(pos) for pos in hits], truncated }
+}
+
+/// The matches that start in the span at `from`, at most `want` of them.
+priv fn Engine.scan_part(e: Engine, p: Pattern, from: u64, want: u64, collect: bool) -> (u64, Vec<u64>) {
+    let n: u64 = 0
+    let hits: Vec<u64> = []
+    e.visit(p, from, std.num.min(from + SPAN, e.total)) { pos =>
+        n += 1
+        if collect { hits.push(pos) }
+        n < want
+    }
+    (n, hits)
+}
+
+/// Rough commonness of byte values in x86 code, to anchor the scan on bytes that rarely occur.
+const BYTE_WEIGHT: [u16; 256] = byte_weights()
+
+const COMMON: [(u8, u16); 56] = [
+    (0x00, 10000), (0xFF, 6000), (0x48, 5500), (0xCC, 5000), (0x8B, 3500), (0x89, 3400), (0x24, 3000), (0x4C, 2800),
+    (0x90, 2700), (0x49, 2500), (0x41, 2400), (0x83, 2300), (0x0F, 2200), (0xE8, 2100), (0x01, 2000), (0x08, 1900),
+    (0xC0, 1800), (0x44, 1750), (0x45, 1700), (0x85, 1650), (0x10, 1600), (0x74, 1550), (0x75, 1500), (0x20, 1450),
+    (0x04, 1400), (0x84, 1350), (0x02, 1300), (0x33, 1250), (0xC3, 1200), (0x8D, 1150), (0x05, 1100), (0x40, 1050),
+    (0x18, 1000), (0x28, 950), (0x30, 900), (0x03, 880), (0xEC, 850), (0xC7, 820), (0xE9, 800), (0x80, 780),
+    (0x0C, 760), (0xF8, 740), (0x50, 720), (0x55, 700), (0x57, 680), (0x56, 660), (0x53, 640), (0x5C, 620),
+    (0x70, 600), (0x88, 580), (0xB8, 560), (0xB9, 540), (0xBA, 520), (0xC4, 500), (0xD0, 480), (0xD2, 460),
+]
+
+/// Least common code bytes from SigMakerEx's frequency tables.
+const RARE: [u8; 14] = [0xA2, 0xAE, 0xA6, 0x9A, 0x9B, 0xA3, 0xB2, 0x96, 0x62, 0x9E, 0x92, 0xAD, 0xD5, 0x67]
+
+priv fn byte_weights() -> [u16; 256] {
+    let w: [u16; 256] = [100; 256]
+    for i in 0..COMMON.len() { w[COMMON[i].0.to_u64()] = COMMON[i].1 }
+    for i in 0..RARE.len() { w[RARE[i].to_u64()] = 10 }
+    w
+}

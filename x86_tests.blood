@@ -1,0 +1,177 @@
+namespace sigmaker.x86
+
+/// The length of the instruction, with a word in front if it isn't valid.
+priv fn size(bits: u32, code: [u8]) -> str {
+    let n = decode(bits, code, 0, 0)
+    match n.status {
+        .Ok => "${n.len}",
+        .Invalid => "invalid ${n.len}",
+        .NoMoreBytes => "cut ${n.len}",
+    }
+}
+
+/// Position and length of the displacement and both immediates.
+priv fn fields(bits: u32, code: [u8]) -> str {
+    let n = decode(bits, code, 0, 0)
+    "${n.disp_at}+${n.disp_len} ${n.imm_at}+${n.imm_len} ${n.imm2_at}+${n.imm2_len}"
+}
+
+priv fn target(bits: u32, code: [u8], ip: u64) -> u64 { decode(bits, code, 0, ip).target }
+
+priv fn flow(code: [u8]) -> Flow { decode(64, code, 0, 0).flow }
+
+priv fn value(code: [u8]) -> u64 { decode(64, code, 0, 0).imm ?? 1 }
+
+test "memory relative to the instruction pointer counts from the end of the instruction" {
+    // lea rax, [rip+10h], not at the start of the slice
+    let lea = decode(64, b"\x90\x48\x8D\x05\x10\x00\x00\x00", 1, 0x1_4000_1000)
+    assert lea.len == 7 && lea.name == .Lea && lea.ip_rel && lea.disp == 0x1_4000_1017
+    // mov dword ptr [rip-4], 1 has an immediate after the displacement
+    let mov = decode(64, b"\xC7\x05\xFC\xFF\xFF\xFF\x01\x00\x00\x00", 0, 0x1000)
+    assert mov.disp == 0x1006 && mov.disp_at == 2 && mov.imm_at == 6 && mov.imm == .Some(1)
+    // lea eax, [eip-1] wraps at 32 bits
+    assert decode(64, b"\x67\x8D\x05\xFF\xFF\xFF\xFF", 0, 0x1_FFFF_FFFC).disp == 2
+    // The same ModRM byte is an absolute address in 32-bit code.
+    let absolute = decode(32, b"\x8B\x05\xF0\xFF\xFF\xFF", 0, 0x1000)
+    assert !absolute.ip_rel && absolute.disp == 0xFFFF_FFF0
+}
+
+test "near branches" {
+    assert target(64, b"\xE8\xFB\xFF\xFF\xFF", 0x1000) == 0x1000
+    assert target(64, b"\x74\xFE", 0x1000) == 0x1000
+    assert target(64, b"\x0F\x84\x00\x01\x00\x00", 0x1000) == 0x1106
+    assert target(32, b"\xE9\x00\x00\x00\x80", 0x8000_0000) == 5
+    // A 66 prefix shortens the branch in 32-bit code only.
+    assert target(64, b"\x66\xE9\x00\x00\x00\x00", 0x1000) == 0x1006
+    assert target(32, b"\x66\xE9\x00\x00\x00\x00", 0x41_1000) == 0x1004
+    assert target(32, b"\x66\xEB\x80", 0x41_0000) == 0xFF83
+    // xbegin has a 16-bit form everywhere
+    assert target(64, b"\x66\xC7\xF8\xFB\xFF", 0x1000) == 0x1000
+    assert target(64, b"\xFF\xE0", 0x1000) == 0
+}
+
+test "control flow and names" {
+    assert flow(b"\x90") == .Next
+    assert flow(b"\xEB\x00") == .Jump
+    assert flow(b"\xFF\x25\x00\x00\x00\x00") == .IndirectJump
+    assert flow(b"\xE3\x00") == .Cond
+    assert flow(b"\xC2\x08\x00") == .Return
+    assert flow(b"\xE8\x00\x00\x00\x00") == .Call
+    assert flow(b"\x41\xFF\xD0") == .IndirectCall
+    assert flow(b"\xCD\x29") == .Interrupt
+    assert flow(b"\x0F\x0B") == .Exception
+    assert flow(b"\xC7\xF8\x00\x00\x00\x00") == .Other
+    assert decode(64, b"\xCC", 0, 0).name == .Int3
+    assert decode(64, b"\x0F\x0B", 0, 0).name == .Ud2
+    assert decode(64, b"\x0F\xB9\xC0", 0, 0).name == .Other
+}
+
+test "positions of operand fields" {
+    // mov dword ptr [rbp-8], imm32
+    assert fields(64, b"\xC7\x45\xF8\x01\x02\x03\x04") == "2+1 3+4 0+0"
+    // mov rax, imm64
+    assert fields(64, b"\x48\xB8\x01\x02\x03\x04\x05\x06\x07\x08") == "0+0 2+8 0+0"
+    // shl eax, 1 has no immediate byte
+    assert fields(64, b"\xD1\xE0") == "0+0 0+0 0+0"
+    assert fields(64, b"\xC8\x10\x00\x01") == "0+0 1+2 3+1"
+    assert fields(64, b"\xA1\x01\x02\x03\x04\x05\x06\x07\x08") == "1+8 0+0 0+0"
+    assert fields(64, b"\x67\xA1\x01\x02\x03\x04") == "2+4 0+0 0+0"
+    // vblendvps xmm0, xmm0, xmm0, xmm0 keeps a register in its last byte
+    assert fields(64, b"\xC4\xE3\x79\x4A\xC0\x00") == "0+0 0+0 0+0"
+    let far = decode(32, b"\xEA\x01\x02\x03\x04\x05\x06", 0, 0)
+    assert far.far && far.flow == .Jump && far.target == 0 && fields(32, b"\xEA\x01\x02\x03\x04\x05\x06") == "0+0 1+4 5+2"
+}
+
+test "values of wide immediates" {
+    assert value(b"\x81\xC0\xF0\xFF\xFF\xFF") == 0xFFFF_FFF0
+    assert value(b"\x48\x81\xC0\xF0\xFF\xFF\xFF") == 0xFFFF_FFFF_FFFF_FFF0
+    assert value(b"\x68\xF0\xFF\xFF\xFF") == 0xFFFF_FFFF_FFFF_FFF0
+    assert value(b"\x48\xB8\x01\x02\x03\x04\x05\x06\x07\x08") == 0x0807_0605_0403_0201
+    assert decode(64, b"\x66\x81\xC0\x01\x02", 0, 0).imm is .None
+    assert decode(64, b"\x83\xC0\x01", 0, 0).imm is .None
+}
+
+test "segments, bases and indexes" {
+    // mov rax, gs:[60h]
+    let teb = decode(64, b"\x65\x48\x8B\x04\x25\x60\x00\x00\x00", 0, 0)
+    assert teb.fs_gs && !teb.indexed && teb.disp == 0x60 && teb.disp_at == 5
+    // A later ds prefix only counts in 32-bit code.
+    assert decode(64, b"\x64\x3E\x8B\x00", 0, 0).fs_gs
+    assert !decode(32, b"\x64\x3E\x8B\x00", 0, 0).fs_gs
+    // mov ecx, [r9+rcx*4+disp32], then an index of 4 with and without REX.X
+    assert decode(64, b"\x41\x8B\x8C\x89\x00\x10\x00\x00", 0, 0).indexed
+    assert !decode(64, b"\x8B\x04\x24", 0, 0).indexed
+    assert decode(64, b"\x42\x8B\x04\x24", 0, 0).indexed
+    // mov eax, [ecx*4+disp32] has no base
+    assert !decode(32, b"\x8B\x04\x8D\x00\x10\x00\x00", 0, 0).indexed
+    // 16-bit addressing: [bx+si-1], [1234h], [bp+10h]
+    let word = decode(32, b"\x67\x8B\x40\xFF", 0, 0)
+    assert word.indexed && word.disp == 0xFFFF
+    assert size(32, b"\x67\x8B\x06\x34\x12\x00\x00") == "5"
+    assert size(32, b"\x67\x8B\x46\x10\x00\x00") == "4"
+}
+
+test "vector prefixes" {
+    // vzeroupper, or lds in 32-bit code
+    assert size(64, b"\xC5\xF8\x77") == "3"
+    assert size(32, b"\xC5\x08\x77") == "2"
+    // vmovups zmm0, [rax+40h] scales its disp8 by 64, and with a broadcast vaddps scales it by 4
+    assert decode(64, b"\x62\xF1\x7C\x48\x10\x40\x01", 0, 0).disp == 0x40
+    assert decode(64, b"\x62\xF1\x7C\x58\x58\x40\xFF", 0, 0).disp == 0xFFFF_FFFF_FFFF_FFFC
+    // Zeroing needs an opmask.
+    assert size(64, b"\x62\xF1\x7C\xC9\x10\xC1") == "6"
+    assert size(64, b"\x62\xF1\x7C\xC8\x10\xC1") == "invalid 6"
+    // vpgatherdd xmm1, [rax+xmm2], xmm3 needs three different registers
+    assert size(64, b"\xC4\xE2\x61\x90\x0C\x10") == "6"
+    assert size(64, b"\xC4\xE2\x61\x90\x14\x10") == "invalid 6"
+    // vmovups has nothing in vvvv, and no vector prefix goes with 66
+    assert size(64, b"\xC5\xF0\x10\xC1") == "invalid 4"
+    assert size(64, b"\x66\xC5\xF8\x10\xC1") == "invalid 5"
+    // vprotb xmm0, xmm1, 3 (XOP), or pop [rax]
+    assert size(64, b"\x8F\xE8\x78\xC0\xC1\x03") == "6"
+    assert size(64, b"\x8F\x00") == "2"
+}
+
+test "invalid and truncated code" {
+    // lock add needs memory
+    assert size(64, b"\xF0\x01\x08") == "3"
+    assert size(64, b"\xF0\x01\xC8") == "invalid 3"
+    // push es is gone from 64-bit code, where its opcode still takes a ModRM byte with it
+    assert size(64, b"\x06\x00") == "invalid 2"
+    assert size(32, b"\x06\x00") == "1"
+    assert size(32, b"\x40\x90") == "1"
+    // pfadd mm0, mm1 and a 3DNow! opcode that doesn't exist
+    assert size(64, b"\x0F\x0F\xC1\x9E") == "4"
+    assert size(64, b"\x0F\x0F\xC1\x00") == "invalid 4"
+    assert size(64, b"\xE8\x00\x00") == "cut 3"
+    assert size(64, b"\x48") == "cut 1"
+    // 14 prefixes leave room for one more byte.
+    assert size(64, b"\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x90") == "15"
+    assert size(64, b"\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66") == "cut 14"
+    assert size(64, b"\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\x66\xEB\x00") == "invalid 15"
+}
+
+priv const FIRST: [u8; 16] = b"\x0F\x0F\x62\xC4\xC5\x8F\x66\xF2\x48\x67\xF0\xFF\x81\xA1\xEA\xC8"
+
+/// Decodes `count` pseudorandom buffers of 1 to 16 bytes and counts the results that leave their buffer.
+@budget(max_heap_allocs: 0)
+priv fn strays(count: u64) -> u64 {
+    let state: u64 = 1
+    let bad: u64 = 0
+    let code: [u8; 16] = FIRST
+    for i in 0..count {
+        for j in 0..16 {
+            state = state.wrapping_mul(0x5851_F42D_4C95_7F2D).wrapping_add(1)
+            code[j] = (state >> 56).to_u8()
+        }
+        code[0] = FIRST[i & 15]
+        let end = 1 + (state >> 40 & 15)
+        let n = decode(if i & 16 == 0 { 64 } else { 32 }, code[..end], 0, state)
+        if n.len == 0 || n.len > end || n.len > 15 { bad += 1 }
+    }
+    bad
+}
+
+test "no input makes the decoder trap, allocate or run past the code" {
+    assert strays(100_000) == 0
+}

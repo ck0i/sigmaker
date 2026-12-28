@@ -1,0 +1,33 @@
+namespace sigmaker
+
+priv fn parse_error(pattern: str) -> str {
+    let _ = Sig.parse(pattern) catch { Fail { why } => return why.clone() }
+    "parsed"
+}
+
+test "every style prints a signature the way its consumer reads it" {
+    let sig = Sig.parse("c1 6c e8 ?? ? ?? ? 8b,50 0x08")?
+    let p = sig.pattern()
+    assert p.ida(false) == "C1 6C E8 ?? ?? ?? ?? 8B 50 08"
+    assert p.ida(true) == "C1 6C E8 ? ? ? ? 8B 50 08"
+    assert p.code(0xCC) == ("\\xC1\\x6C\\xE8\\xCC\\xCC\\xCC\\xCC\\x8B\\x50\\x08", "xxx????xxx")
+    assert p.inline(0xAE, .None) == "const BYTE name_me[]={0xC1,0x6C,0xE8,0xAE,0xAE,0xAE,0xAE,0x8B,0x50,0x08};"
+    assert p.inline(0xAD, .Some("123-foo")).starts_with("const BYTE _123_foo[]={0xC1,")
+    let code = Sig.parse("code:\\xC1\\x6C\\xE8\\x00\\x00\\x00\\x00\\x8B\\x50\\x08|xxx????xxx")?
+    assert code.pattern().ida(false) == p.ida(false)
+}
+
+test "bad patterns say what is wrong" {
+    assert parse_error(" ") == "empty signature pattern"
+    assert parse_error("48 ZZ") == "invalid hex digit 'Z'"
+    assert parse_error("48 123") == "invalid pattern token '123' (expected hex byte or '?' / '??')"
+    assert parse_error("code:\\x48") == "code: pattern must be formatted as 'code:\\xAA\\xBB|xx'"
+    assert parse_error("code:\\x4|x") == "truncated \\x escape"
+    assert parse_error("code:\\x48|xx") == "code: pattern byte count (1) != mask length (2)"
+}
+
+test "trimming drops only trailing wildcards" {
+    let sig = Sig.parse("E8 ? 05 ? ?")?
+    sig.trim()
+    assert sig.pattern().ida(true) == "E8 ? 05"
+}

@@ -1,0 +1,8 @@
+.blood/
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+tools/x86table/target/
+tools/x86table/Cargo.lock

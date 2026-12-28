@@ -1,0 +1,117 @@
+/// Mach-O images of either word size and byte order.
+namespace sigmaker.binary
+
+const LC_SEGMENT: u64 = 0x1
+const LC_SYMTAB: u64 = 0x2
+const LC_SEGMENT_64: u64 = 0x19
+const LC_MAIN: u64 = 0x8000_0028
+const BAD_COMMAND: str = "Invalid Mach-O command size"
+
+priv fn macho(path: str, data: [u8], format: Format, opts: sigmaker.LoadOptions) -> Binary fails { sigmaker.Fail } {
+    let word: u64 = if format == .MachO64 { 8 } else { 4 }
+    let r = Reader { data, big: data[0] == 0xFE, word }
+    let header_size = 24 + word
+    need(data, 0, 1, header_size, "Invalid Mach-O header size or alignment")?
+
+    // Commands that run past the end of their table are ignored, together with everything after them.
+    let at = header_size
+    let end = header_size + u32_at(r, 20)
+    let left = if end <= data.len() { u32_at(r, 16) } else { 0 }
+    let segment_size = 40 + 4 * word
+    let section_size: u64 = 56 + 3 * word
+    let default_base: Option<u64> = .None
+    let section_at: Vec<u64> = []
+    let (symbols_at, symbol_count, strings_at, strings_size) = (0u64, 0u64, 0u64, 0u64)
+    let entry: Option<u64> = .None
+    while left > 0 && end - at >= 8 {
+        let size = u32_at(r, at + 4)
+        if size < 8 || size > end - at { break }
+        let kind = u32_at(r, at)
+        if kind == (if word == 8 { LC_SEGMENT_64 } else { LC_SEGMENT }) {
+            if size < segment_size { fail sigmaker.Fail { why: BAD_COMMAND } }
+            if word_at(r, at + 24 + 3 * word) > 0 {
+                let page = word_at(r, at + 24) & ~0xFFF
+                default_base = .Some(std.num.min(page, default_base ?? page))
+            }
+            let count = u32_at(r, at + 32 + 4 * word)
+            if count > (size - segment_size) / section_size {
+                fail sigmaker.Fail { why: "Invalid Mach-O number of sections" }
+            }
+            for i in 0..count { section_at.push(at + segment_size + i * section_size) }
+        } else if kind == LC_SYMTAB {
+            if size < 24 { fail sigmaker.Fail { why: BAD_COMMAND } }
+            symbols_at = u32_at(r, at + 8)
+            symbol_count = u32_at(r, at + 12)
+            strings_at = u32_at(r, at + 16)
+            strings_size = u32_at(r, at + 20)
+            need(data, symbols_at, symbol_count, 8 + word, "Invalid Mach-O symbol table offset or size")?
+        } else if kind == LC_MAIN && size >= 24 && entry.is_none() {
+            entry = .Some(u64_at(r, at + 8))
+        }
+        at += size
+        left -= 1
+    }
+    // Skips `__PAGEZERO`, which has no file contents.
+    let base = opts.image_base ?? default_base ?? 0
+    let slide = base.wrapping_sub(default_base ?? 0)
+
+    let sections: Vec<Section> = Vec.with_capacity(section_at.len())
+    for s in section_at {
+        let address = word_at(r, s + 32)
+        let vsize = word_at(r, s + 32 + word)
+        let segment = name_field(data, s + 16, 16)
+        if vsize == 0 || address == 0 && segment.eq(b"__DWARF") { continue }
+        let name = name_field(data, s, 16)
+        let flags = u32_at(r, s + 48 + 2 * word)
+        let kind = flags & 0xFF
+        // S_ZEROFILL, S_GB_ZEROFILL and S_THREAD_LOCAL_ZEROFILL.
+        let is_zero = kind == 0x1 || kind == 0xC || kind == 0x12
+        let from = if is_zero { 0 } else { u32_at(r, s + 32 + 2 * word) }
+        let (file_offset, file_len) = clamp(data, from, if is_zero { 0 } else { vsize }, vsize)
+        let va = address.wrapping_add(slide)
+        sections.push(Section {
+            name: name.to_str() ?? "", va, rva: va.wrapping_sub(base), vsize, file_offset, file_len,
+            executable: is_text(data, s) || flags & 0x8000_0000 != 0, readable: true,
+            writable: segment.eq(b"__DATA") && (name.eq(b"__data") || name.eq(b"__bss")),
+        })
+    }
+
+    let symbols: Vec<Symbol> = []
+    for i in 0..symbol_count {
+        let s = symbols_at + i * (8 + word)
+        let kind = data[s + 4]
+        let section = data[s + 5].to_u64()
+        // Defined in a section and not a debugger entry.
+        if kind & 0xEE != 0x0E || section == 0 || section > section_at.len() { continue }
+        let address = word_at(r, s + 8)
+        if address == 0 || !is_text(data, section_at[section - 1]) { continue }
+        let .Some(name) = text_at(data, strings_at + u32_at(r, s), strings_at + strings_size) else { continue }
+        if name.is_empty() { continue }
+        symbols.push(Symbol {
+            name, va: address.wrapping_add(slide), size: .None, executable: true, is_export: kind & 1 != 0,
+        })
+    }
+    // LC_MAIN counts from the start of the image.
+    let start = entry ?? 0
+    let entry_va: Option<u64> = if start == 0 { .None } else { .Some(start.wrapping_add(base)) }
+    let arch = macho_arch(u32_at(r, 4))
+    sectioned(path, data, format, move arch, base, entry_va, move sections, move symbols)
+}
+
+priv fn is_text(data: [u8], section: u64) -> bool {
+    name_field(data, section, 16).eq(b"__text") && name_field(data, section + 16, 16).eq(b"__TEXT")
+}
+
+priv fn macho_arch(cpu: u64) -> Arch {
+    .Unsupported(match cpu {
+        7 => return .X86,
+        0x0100_0007 => return .X64,
+        8 => "Mips",
+        12 => "Arm",
+        0x0100_000C => "Aarch64",
+        0x0200_000C => "Aarch64_Ilp32",
+        18 => "PowerPc",
+        0x0100_0012 => "PowerPc64",
+        _ => "Unknown",
+    })
+}

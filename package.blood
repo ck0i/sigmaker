@@ -1,0 +1,13 @@
+Package {
+    name: "sigmaker"
+    version: "0.1.0"
+    entry: "sigmaker.main"
+    ffi: Ffi {
+        symbols: [
+            "CloseHandle", "CreateFileW", "FormatMessageW", "GetCommandLineW", "GetLastError",
+            "IsProcessorFeaturePresent", "lstrcpynW",
+        ]
+        // The static CRT keeps the exe free of VCRUNTIME140.dll.
+        windows: Link { libs: ["kernel32", "libcmt", "libvcruntime", "libucrt"] }
+    }
+}

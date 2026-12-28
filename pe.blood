@@ -1,0 +1,244 @@
+/// Portable Executable images, read from a file or from a memory dump.
+namespace sigmaker.binary
+
+const MZ: u16 = 0x5A4D
+const NT_SIGNATURE: u32 = 0x4550
+
+/// The optional header's magic, or 0 when the headers don't lead to one.
+priv fn pe_magic(data: [u8]) -> u16 {
+    if data.len() < 64 { return 0 }
+    let nt = std.bytes.load_u32_le(data, 60).to_u64()
+    if nt + 120 > data.len() || std.bytes.load_u32_le(data, nt) != NT_SIGNATURE { return 0 }
+    std.bytes.load_u16_le(data, nt + 24)
+}
+
+priv fn pe(path: str, data: [u8], format: Format, opts: sigmaker.LoadOptions) -> Binary fails { sigmaker.Fail } {
+    let r = Reader { data }
+    let wide = format == .Pe64
+    let nt = u32_at(r, 60)
+    // The part of the optional header before its data directories.
+    let fixed: u64 = if wide { 112 } else { 96 }
+    let dirs = nt + 24 + fixed
+    need(data, nt, 1, 24 + fixed, "Invalid PE headers offset or size")?
+    let optional = u16_at(r, nt + 20)
+    if optional < fixed { fail sigmaker.Fail { why: "PE optional header size is too small" } }
+    need(data, dirs, optional - fixed, 1, "Invalid PE optional header size")?
+    let dir_count = u32_at(r, dirs - 4)
+    if dir_count > (optional - fixed) / 8 { fail sigmaker.Fail { why: "Invalid PE number of RVA and sizes" } }
+    let table = nt + 24 + optional
+    let count = u16_at(r, nt + 6)
+    need(data, table, count, 40, "Invalid COFF/PE section headers")?
+
+    let default_base = if wide { u64_at(r, nt + 48) } else { u32_at(r, nt + 52) }
+    let base = opts.image_base ?? default_base
+    let sections: Vec<Section> = Vec.with_capacity(count)
+    for i in 0..count { sections.push(pe_section(r, table + i * 40, base, opts.mapped)) }
+    sections.sort_by({ x, y => x.rva.cmp(y.rva) })
+
+    let arch: Arch = match u16_at(r, nt + 4) {
+        0x8664 => .X64,
+        0x014C => .X86,
+        0x01C4 => .Unsupported("Arm"),
+        0xAA64 | 0xA641 => .Unsupported("Aarch64"),
+        _ => .Unsupported("Unknown"),
+    }
+    let dirs = Directories { r, at: dirs, count: dir_count }
+    let symbols: Vec<Symbol> = []
+    exports(dirs, sections, base, mut symbols)
+    if !opts.mapped { coff_symbols(r, nt, table, default_base, base, mut symbols) }
+
+    let entry = u32_at(r, nt + 40)
+    let size = u32_at(r, nt + 80)
+    Binary {
+        path: path.clone(), data, format, image_base: base, size_of_image: size, min_va: base,
+        max_va: std.num.max(end_of(sections), base.saturating_add(size)),
+        entry_va: if entry == 0 { .None } else { .Some(base.wrapping_add(entry)) },
+        pdata: if arch == .X64 { pdata(directory(dirs, sections, 3)) } else { [] },
+        relocs: base_relocs(directory(dirs, sections, 5)), arch, sections, symbols,
+    }
+}
+
+/// The data directories at `at`.
+@derive(Copy)
+priv struct Directories {
+    r: Reader
+    at: u64
+    count: u64
+}
+
+/// The contents of directory `i`, empty when the image has none.
+priv fn directory(d: Directories, sections: [Section], i: u64) -> [u8] {
+    let data = d.r.data
+    if i >= d.count { return data[..0] }
+    let rva = u32_at(d.r, d.at + i * 8)
+    if rva == 0 { data[..0] } else { rva_bytes(data, sections, rva, u32_at(d.r, d.at + i * 8 + 4)) }
+}
+
+priv fn pe_section(r: Reader, at: u64, base: u64, mapped: bool) -> Section {
+    let rva = u32_at(r, at + 12)
+    let raw_size = u32_at(r, at + 16)
+    let raw_at = u32_at(r, at + 20)
+    let flags = u32_at(r, at + 36)
+    let vsize = u32_at(r, at + 8)
+    if vsize == 0 { vsize = raw_size }
+    let (file_offset, file_len) = if mapped {
+        clamp(r.data, rva, vsize, vsize)
+    } else if raw_size == 0 || raw_at >= r.data.len() {
+        clamp(r.data, 0, 0, 0)
+    } else {
+        clamp(r.data, raw_at, raw_size, vsize)
+    }
+    // Containing code counts as executable, whatever the page protection says.
+    let executable = flags & 0x2000_0020 != 0
+    Section {
+        name: std.text.from_utf8_lossy(name_field(r.data, at, 8)), va: base.wrapping_add(rva), rva, vsize, file_offset,
+        file_len, executable, readable: executable || flags & 0x4000_0000 != 0, writable: flags & 0x8000_0000 != 0,
+    }
+}
+
+/// Up to `size` file bytes at `rva`, cut off where the section's contents end. `sections` are sorted by RVA.
+priv fn rva_bytes(data: [u8], sections: [Section], rva: u64, size: u64) -> [u8] {
+    let i = std.slice.partition_point(sections, { s => s.rva <= rva })
+    if i == 0 { return data[..0] }
+    let s: view Section = sections[i - 1]
+    let off = rva - s.rva
+    if off >= s.file_len { return data[..0] }
+    let from = s.file_offset + off
+    data[from..from + std.num.min(s.file_len - off, size)]
+}
+
+priv fn pdata(d: [u8]) -> Vec<Pdata> {
+    let out: Vec<Pdata> = Vec.with_capacity(d.len() / 12)
+    for i in 0..d.len() / 12 {
+        let p = Pdata {
+            begin_rva: std.bytes.load_u32_le(d, i * 12), end_rva: std.bytes.load_u32_le(d, i * 12 + 4),
+            unwind_rva: std.bytes.load_u32_le(d, i * 12 + 8),
+        }
+        if p.begin_rva != 0 && p.end_rva > p.begin_rva { out.push(p) }
+    }
+    out
+}
+
+priv fn base_relocs(d: [u8]) -> Vec<Reloc> {
+    let out: Vec<Reloc> = []
+    let block: u64 = 0
+    while block + 8 <= d.len() {
+        let page = std.bytes.load_u32_le(d, block).to_u64()
+        let size = std.bytes.load_u32_le(d, block + 4).to_u64()
+        if size < 8 || size > d.len() - block { break }
+        let at = block + 8
+        block += size
+        while at + 2 <= block {
+            let entry = std.bytes.load_u16_le(d, at).to_u64()
+            let kind = entry >> 12
+            // HIGHADJ carries its low half in the next entry.
+            at += if kind == 4 { 4 } else { 2 }
+            let len: u64 = match kind {
+                1 | 2 | 4 => 2,
+                3 => 4,
+                10 => 8,
+                _ => 0,
+            }
+            if len != 0 { out.push(Reloc { rva: page + (entry & 0xFFF), len }) }
+        }
+    }
+    out.sort_unstable()
+    out.dedup()
+    out
+}
+
+/// A named export, chained to the next name of the same function.
+@derive(Copy)
+priv struct Alias {
+    rva: u32
+    /// Position in the name table plus one, or 0.
+    next: u32
+}
+
+/// Adds the exports in ordinal order with every name each one has. Forwarders are left out.
+priv fn exports(d: Directories, sections: [Section], base: u64, mut out: Vec<Symbol>) {
+    let dir = directory(d, sections, 0)
+    if dir.len() < 40 { return }
+    let dir_rva = u32_at(d.r, d.at)
+    let data = d.r.data
+    let h = Reader { data: dir }
+    let funcs = rva_bytes(data, sections, u32_at(h, 28), u32_at(h, 20) * 4)
+    let names = rva_bytes(data, sections, u32_at(h, 32), u32_at(h, 24) * 4)
+    let ordinals = rva_bytes(data, sections, u32_at(h, 36), u32_at(h, 24) * 2)
+    let name_count = std.num.min(names.len() / 4, ordinals.len() / 2)
+
+    // Name ordinals have 16 bits, so later functions never have a name.
+    let first: Vec<u32> = Vec.filled(std.num.min(funcs.len() / 4, 0x1_0000), 0)
+    let aliases: Vec<Alias> = Vec.filled(name_count, Alias { rva: 0, next: 0 })
+    for back in 0..name_count {
+        let i = name_count - 1 - back
+        let f = std.bytes.load_u16_le(ordinals, i * 2).to_u64()
+        let rva = std.bytes.load_u32_le(names, i * 4)
+        if f < first.len() && !export_name(data, sections, rva).is_empty() {
+            aliases[i] = Alias { rva, next: first[f] }
+            first[f] = (i + 1).to_u32()
+        }
+    }
+    for f in 0..funcs.len() / 4 {
+        let rva = std.bytes.load_u32_le(funcs, f * 4).to_u64()
+        if rva == 0 || rva >= dir_rva && rva - dir_rva < dir.len() { continue }
+        let va = base.wrapping_add(rva)
+        let next = if f < first.len() { first[f] } else { 0 }
+        if next == 0 { out.push(export("ordinal_${u32_at(h, 16).wrapping_add(f).to_u32()}", va)) }
+        while next != 0 {
+            let alias = aliases[next.to_u64() - 1]
+            out.push(export(std.text.from_utf8_lossy(export_name(data, sections, alias.rva)), va))
+            next = alias.next
+        }
+    }
+}
+
+priv fn export_name(data: [u8], sections: [Section], rva: u32) -> [u8] {
+    // Decorated C++ names get long, so the bound is generous.
+    let text = rva_bytes(data, sections, rva.to_u64(), 4096)
+    text[..text.find_byte(0, text.len(), 0)]
+}
+
+priv fn export(move name: str, va: u64) -> Symbol {
+    Symbol { name, va, size: .None, executable: false, is_export: true }
+}
+
+const SYM_EXTERNAL: u8 = 2
+const SYM_STATIC: u8 = 3
+const SYM_WEAK_EXTERNAL: u8 = 105
+
+/// Adds the functions of the COFF symbol table that MinGW and other linkers leave in. A broken table adds nothing.
+priv fn coff_symbols(r: Reader, nt: u64, table: u64, default_base: u64, base: u64, mut out: Vec<Symbol>) {
+    let first = u32_at(r, nt + 12)
+    let count = u32_at(r, nt + 16)
+    let strings = first + count * 18
+    if first == 0 || strings + 4 > r.data.len() { return }
+    let strings_end = strings + u32_at(r, strings)
+    let next: u64 = 0
+    while next < count {
+        let at = first + next * 18
+        let aux = r.data[at + 17].to_u64()
+        let has_aux = aux > 0 && next + 1 < count
+        next += 1 + aux
+        let class = r.data[at + 16]
+        let section = u16_at(r, at + 12)
+        let is_function = u16_at(r, at + 14) & 0x30 == 0x20
+        if !is_function || !(class == SYM_EXTERNAL || class == SYM_STATIC || class == SYM_WEAK_EXTERNAL) { continue }
+        // Numbers from 0xFEFF up are special values.
+        if section == 0 || section >= 0xFEFF || section > u16_at(r, nt + 6) { continue }
+        let rva = u32_at(r, table + (section - 1) * 40 + 12) + u32_at(r, at + 8)
+        let address = default_base.wrapping_add(rva)
+        if address == 0 { continue }
+        let name = if r.data[at] == 0 {
+            text_at(r.data, strings + u32_at(r, at + 4), strings_end)
+        } else {
+            (try name_field(r.data, at, 8).to_str()).ok()
+        }
+        let .Some(name) = name else { continue }
+        let size = if class == SYM_EXTERNAL && has_aux { u32_at(r, at + 22) } else { 0 }
+        out.push(Symbol {
+            name, va: base.wrapping_add(address.saturating_sub(default_base)),
+            size: if size == 0 { .None } else { .Some(size) }, executable: true, is_export: false,
+        })
+    }
+}

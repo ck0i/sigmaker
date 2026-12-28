@@ -1,0 +1,85 @@
+namespace sigmaker.cli
+
+priv fn refusal(line: str, color: bool) -> Exit { answer(line, Term { width: 100, color_out: color, color_err: color }) }
+
+priv fn answer(line: str, term: Term) -> Exit {
+    let args: Vec<str> = if line.is_empty() { [] } else { line.split(" ") }
+    try {
+        parse(args, "sigmaker.exe", term)?
+        Exit { code: 0, to_stderr: false, text: "parsed" }
+    } catch { Exit { code, to_stderr, text } => Exit { code, to_stderr, text } }
+}
+
+priv fn parsed(line: str) -> sigmaker.Cli fails { Exit } {
+    parse(line.split(" "), "sigmaker.exe", Term { width: 100, color_out: false, color_err: false })?
+}
+
+priv fn reason<T>(r: Result<T, sigmaker.Fail>) -> str { why(r) ?? "accepted" }
+
+test "options count on both sides of the command, and the later side wins" {
+    let c = parsed("-vojson --threads 4 scan -otext a.exe --offset -0x10 -- -x --limit")?
+    assert c.verbose && c.output == .Text && c.threads == 4
+    assert c.verb == .Scan && c.jobs.op == .Scan && c.binary == "a.exe"
+    assert c.jobs.offset == -16 && c.jobs.limit == 100
+    assert c.items.len() == 2 && c.items[0] == "-x" && c.items[1] == "--limit"
+    assert parsed("func a.exe -s=ida2 -cmin")?.jobs.criteria == .Minimal
+    assert parsed("batch a.exe")?.file == .Some("-")
+    assert parsed("funcs a.exe --limit 7")?.max_funcs == 7
+}
+
+test "a bad value waits for the next argument, a missing one names the command it belongs to" {
+    let e = refusal("--threads x func", false)
+    assert e.code == 2 && e.to_stderr
+    assert e.text == "error: the following required arguments were not provided:\n  <BINARY>\n\nUsage: sigmaker.exe func <BINARY> [TARGETS]...\n\nFor more information, try '--help'.\n"
+    assert refusal("func a.exe --min-bytes x --bogus", false).text.starts_with("error: unexpected argument '--bogus' found")
+}
+
+test "a value for a flag lists the arguments of the commands already used" {
+    let e = refusal("info a.exe --raw --raw=1", false)
+    assert e.text.contains("\n\nUsage: sigmaker.exe info --raw <BINARY>\n")
+    let g = refusal("funcs a.exe --limit 1 --raw=1", false)
+    assert g.text.contains("\n\nUsage: sigmaker.exe funcs --raw <BINARY|--filter <FILTER>|--min-size <MIN_SIZE>|--limit <LIMIT>|--named-only>\n")
+}
+
+test "tips look at similar names, then at the commands that follow" {
+    assert refusal("fun", false).text.contains("  tip: some similar subcommands exist: 'funcs', 'func'\n")
+    assert refusal("--limt 3 scan", false).text.contains("  tip: 'scan --limit' exists\n")
+    assert refusal("info a.exe -x", false).text.contains("  tip: to pass '-x' as a value, use '-- -x'\n")
+}
+
+test "help goes to stdout unless the command is missing" {
+    let help = refusal("-h", false)
+    let missing = refusal("", false)
+    assert help.code == 0 && !help.to_stderr && missing.code == 2 && missing.to_stderr
+    assert help.text == missing.text
+    assert refusal("help func", false).text == refusal("func --help", false).text
+    assert refusal("-V", false).text == "sigmaker 0.1.0\n"
+}
+
+test "help wraps to the width" {
+    let narrow = Term { width: 40, color_out: false, color_err: false }
+    let wide = Term { width: 400, ..narrow }
+    assert answer("info -h", narrow).text.contains("  -v, --verbose\n          Emit verbose diagnostics and\n          timings to stderr\n")
+    assert answer("info -h", wide).text.contains("  -v, --verbose                        Emit verbose diagnostics and timings to stderr\n")
+    assert answer("info --help", narrow).text.contains("          - ida-short: IDA spaced hex\n            with single '?' wildcards\n")
+}
+
+test "colors, and escape sequences in arguments" {
+    assert refusal("-V=", true).text == "sigmaker 0.1.0\n"
+    assert refusal("func a.exe -x", true).text.starts_with("\x1b[1m\x1b[31merror:\x1b[0m unexpected argument '\x1b[33m-x\x1b[0m' found\n")
+    assert plain("a\x1b[1;31mb\x1b]0;t\x07c\u{e9}\x01\td\x1b") == "abc\u{e9}\td"
+    assert plain("\x1b\u{e9}[1mx") == "x"
+    assert !wants_color(true, .Some("1"), .Some("1"), .None, .None, .None)
+    assert wants_color(false, .Some(""), .Some("0"), .Some("0"), .None, .None)
+    assert !wants_color(true, .None, .None, .None, .Some("dumb"), .None) && wants_color(true, .None, .None, .None, .None, .None)
+}
+
+test "numbers" {
+    assert parse_u64_hex(" 1Fh ")? == 31 && parse_u64_hex("12345678901234567890")? == 12345678901234567890
+    assert parse_size("10")? == 10 && parse_size("0X10")? == 16
+    assert reason(try parse_size("ff")) == "invalid size 'ff': invalid digit found in string"
+    assert reason(try parse_byte("0x100")) == "byte value out of range (0..=0xFF): 0x100"
+    assert parse_signed("--5")? == 5 && parse_signed("- 0x10")? == -16
+    assert parse_signed("--9223372036854775808")? == std.i64.MIN
+    assert reason(try parse_signed("9999999999999999999z")) == "invalid signed integer '9999999999999999999z': number too large to fit in target type"
+}

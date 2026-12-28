@@ -1,0 +1,126 @@
+/// The few things that need the operating system directly.
+namespace sigmaker
+
+extern service Win32 {
+    fn last_error() -> u32 = "GetLastError";
+    fn format_message(flags: u32, source: u64, id: u32, lang: u32, @ptr mut out: [u16], len: u32, args: u64) -> u32 = "FormatMessageW";
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> i64 = "CreateFileW";
+    fn close_handle(handle: i64) -> i32 = "CloseHandle";
+    fn has_feature(id: u32) -> i32 = "IsProcessorFeaturePresent";
+    fn command_line() -> u64 = "GetCommandLineW";
+    fn copy_text(@ptr mut out: [u16], from: u64, len: i32) -> u64 = "lstrcpynW";
+}
+
+/// `The system cannot find the file specified. (os error 2)`
+priv fn os_error(code: u32) -> str needs { Win32 } {
+    let buf: Vec<u16> = Vec.filled(2048, 0)
+    // FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS
+    let n = Win32.format_message(0x1200, 0, code, 0, mut buf.view_of_mut(), 2048, 0)
+    let text = std.sys.utf16_slice_to_utf8(buf[..n.to_u64()]) ?? ""
+    "${trim(text)} (os error $code)"
+}
+
+/// Checks that `path` opens for reading, so that a refusal can be reported with the system's own words.
+priv fn probe(path: str) needs { Win32 } fails { Fail } {
+    // GENERIC_READ, FILE_SHARE_READ | WRITE | DELETE, OPEN_EXISTING
+    let handle = Win32.create_file(std.sys.to_win32_wide_path(path), 0x8000_0000, 7, 0, 3, 0, 0)
+    let code = Win32.last_error()
+    if handle == -1 { fail Fail { why: os_error(code) } }
+    let _ = Win32.close_handle(handle)
+}
+
+pub fn map_file(path: str) -> std.ReadMap needs { Win32, std.sys.Fs } fails { Fail } {
+    try { probe(path)? } catch { Fail { why } => fail Fail { why: "failed to open '$path': $why" } }
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { kind, .. } => fail Fail { why: "failed to mmap '$path': ${kind.message()}" }
+    }
+}
+
+pub fn has_avx2() -> bool needs { Win32 } { Win32.has_feature(40) != 0 }
+
+/// Reads a whole text input, `-` for stdin. Windows PowerShell redirection writes UTF-16LE or a
+/// UTF-8 BOM, so both are handled.
+pub fn read_input(path: str) -> str needs { Win32, std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let bytes = std.bytes.Bytes.new()
+    let why = ""
+    if path == "-" {
+        while (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 {}
+    } else {
+        try { probe(path)? } catch { Fail { why: e } => { why = e.clone() } }
+        if why.is_empty() {
+            bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => {
+                why = kind.message()
+                []
+            } })
+        }
+    }
+    let d: [u8] = bytes
+    if d.starts_with(b"\xFF\xFE") {
+        let units = [d.load_u16_le(i * 2 + 2) for i in 0..(d.len() - 2) / 2]
+        return std.sys.utf16_to_utf8(units) catch { _ => fail Fail { why: "failed to read '$path': invalid utf-16: lone surrogate found" } }
+    }
+    if why.is_empty() { why = utf8_error(d) }
+    if !why.is_empty() { fail Fail { why: "failed to read '$path': $why" } }
+    std.text.from_utf8_lossy(if d.starts_with(b"\xEF\xBB\xBF") { d[3..] } else { d })
+}
+
+/// Why `d` isn't UTF-8, empty if it is.
+priv fn utf8_error(d: [u8]) -> str {
+    let i: u64 = 0
+    while i < d.len() {
+        i += d.utf8_step(i) catch { std.Malformed => {
+            // The length of the maximal invalid prefix, as the Unicode standard counts it.
+            let lead = d[i]
+            let want: u64 = if lead >= 0xC2 && lead <= 0xDF { 2 } else if lead & 0xF0 == 0xE0 { 3 } else if lead >= 0xF0 && lead <= 0xF4 { 4 } else { 1 }
+            for k in 1..want {
+                if i + k == d.len() { return "incomplete utf-8 byte sequence from index $i" }
+                let c = d[i + k]
+                let first = k == 1
+                let lo: u8 = if first && lead == 0xE0 { 0xA0 } else if first && lead == 0xF0 { 0x90 } else { 0x80 }
+                let hi: u8 = if first && lead == 0xED { 0x9F } else if first && lead == 0xF4 { 0x8F } else { 0xBF }
+                if c < lo || c > hi { return "invalid utf-8 sequence of $k bytes from index $i" }
+            }
+            return "invalid utf-8 sequence of 1 bytes from index $i"
+        } }
+    }
+    ""
+}
+
+/// `Tasks` on at most `limit` threads, 0 for as many as there are CPUs.
+pub layer PoolLimit(limit: u64): std.tasks.Tasks needs { std.tasks.Tasks } {
+    fn width() -> u64 { if limit == 0 { std.tasks.Tasks.width() } else { limit } }
+    ..
+}
+
+/// The program's name the way the shell passed it, without its directory.
+pub fn program_name() -> str needs { Win32 } {
+    let line: Vec<u16> = Vec.filled(4096, 0)
+    let _ = Win32.copy_text(mut line.view_of_mut(), Win32.command_line(), 4096)
+    let quoted = line[0] == '"'
+    let from: u64 = if quoted { 1 } else { 0 }
+    let to = from
+    while line[to] != 0 && (if quoted { line[to] != '"' } else { line[to] != ' ' && line[to] != '\t' }) {
+        if line[to] == '\\' || line[to] == '/' { from = to + 1 }
+        to += 1
+    }
+    std.sys.utf16_slice_to_utf8(line[from..to]) ?? "sigmaker"
+}
+
+/// The window width that help is wrapped to, and which streams take colors.
+pub fn terminal() -> cli.Term needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let width = parse_uint(std.sys.Env.var("COLUMNS") ?? "", 10) ?? 100
+    for fd in [2i32, 1] {
+        let size = std.os.term_winsize(fd) catch { std.os.Errno { .. } => continue }
+        width = size.cols.to_u64()
+    }
+    cli.Term { width, color_out: takes_color(1), color_err: takes_color(2) }
+}
+
+priv fn takes_color(fd: i32) -> bool needs { std.os.Libc, std.sys.Env, std.sys.Stdio } {
+    let on = cli.wants_color(
+        std.sys.Stdio.is_tty(fd), std.sys.Env.var("NO_COLOR"), std.sys.Env.var("CLICOLOR_FORCE"),
+        std.sys.Env.var("CLICOLOR"), std.sys.Env.var("TERM"), std.sys.Env.var("CI"),
+    )
+    if on { let _ = std.sys.enable_vt_if_console(fd) }
+    on
+}

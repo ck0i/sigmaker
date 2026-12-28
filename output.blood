@@ -1,0 +1,459 @@
+/// Prints results as JSON, plain text or bare signatures.
+namespace sigmaker
+
+@derive(Copy)
+pub struct Stats {
+    pub total: u64
+    pub failed: u64
+    pub indexed: bool
+    pub avx2: bool
+    pub scan_bytes: u64
+    pub load_ms: f64
+    pub index_ms: f64
+    pub query_ms: f64
+    pub elapsed_ms: f64
+}
+
+/// Nanoseconds as milliseconds with 3 decimals.
+pub fn millis(ns: u64) -> f64 { ((ns + 500) / 1000).to_f64() / 1000.0 }
+
+pub fn SigStyle.name(s: SigStyle) -> str {
+    match s { .Ida => "ida", .IdaShort => "ida-short", .Code => "code", .Inline => "inline" }
+}
+
+priv fn Op.name(o: Op) -> str {
+    match o { .Func => "func", .Addr => "addr", .Range => "range", .Xref => "xref", .Scan => "scan" }
+}
+
+priv fn Criteria.name(c: Criteria) -> str {
+    match c { .Entry => "entry", .Minimal => "minimal", .Full => "full" }
+}
+
+/// The name in JSON and in text.
+priv fn SigKind.names(k: SigKind) -> (str, str) {
+    match k {
+        .Function => ("function", "Function"),
+        .FunctionXref => ("function_xref", "Function xref"),
+        .Address => ("address", "Address"),
+        .Range => ("range", "Range"),
+        .Xref => ("xref", "Xref"),
+    }
+}
+
+priv fn put_text(mut w: json.Writer, key: str, s: str) {
+    w.key(key)
+    w.text(s)
+}
+
+priv fn put_uint(mut w: json.Writer, key: str, n: u64) {
+    w.key(key)
+    w.uint(n)
+}
+
+priv fn put_bool(mut w: json.Writer, key: str, b: bool) {
+    w.key(key)
+    w.bool(b)
+}
+
+priv fn put_hex(mut w: json.Writer, key: str, x: u64) {
+    w.key(key)
+    w.hex(x)
+}
+
+pub fn put_ms(mut w: json.Writer, key: str, ms: f64) {
+    w.key(key)
+    w.float(ms)
+}
+
+/// `<name>va` and `<name>rva`.
+priv fn put_va(mut w: json.Writer, name: str, va: u64, bin: binary.Binary) {
+    put_hex(mut w, "${name}va", va)
+    put_hex(mut w, "${name}rva", bin.rva(va))
+}
+
+priv fn put_symbol(mut w: json.Writer, key: str, va: u64, bin: binary.Binary) {
+    if bin.symbol_at(va) is .Some(s) { put_text(mut w, key, s.name) }
+}
+
+pub fn put_arch(mut w: json.Writer, arch: binary.Arch) {
+    w.key("arch")
+    match arch {
+        .X64 => w.text("x64"),
+        .X86 => w.text("x86"),
+        .Unsupported(name) => {
+            w.begin_object()
+            put_text(mut w, "unsupported", name)
+            w.end_object()
+        },
+    }
+}
+
+pub fn put_result(mut w: json.Writer, r: JobResult, bin: binary.Binary, d: JobDefaults) {
+    w.begin_object()
+    put_uint(mut w, "index", r.index)
+    if r.id is .Some(id) {
+        w.key("id")
+        w.id(id)
+    }
+    put_text(mut w, "op", r.op.name())
+    put_bool(mut w, "ok", !(r.body is .Failed { .. }))
+    match r.body {
+        .Failed { input, why } => {
+            if input is .Some(s) { put_text(mut w, "input", s) }
+            put_text(mut w, "error", why)
+        },
+        .Sig(g) => put_signature(mut w, r, g, bin, d),
+        .Scan(s) => {
+            put_uint(mut w, "size", s.sig.bytes.len())
+            put_uint(mut w, "wildcards", wildcards(s.sig.mask))
+            put_bool(mut w, "unique", !s.truncated && s.count == 1)
+            put_uint(mut w, "match_count", s.count)
+            put_text(mut w, "pattern", s.sig.pattern().ida(false))
+            put_bool(mut w, "truncated", s.truncated)
+            if s.matches is .Some(matches) {
+                w.key("matches")
+                w.begin_array()
+                for m in matches { put_match(mut w, m, bin) }
+                w.end_array()
+            }
+        },
+    }
+    w.end_object()
+}
+
+/// The array name in `inline` signatures: a textual id, else the symbol.
+priv fn JobResult.name_for(r: JobResult, g: Generated, bin: binary.Binary) -> Option<str> {
+    if r.id is .Some(.Text(s)) { return .Some(s.clone()) }
+    if g.symbol(bin) is .Some(s) { .Some(s.to_owned()) } else { .None }
+}
+
+priv fn put_signature(mut w: json.Writer, r: JobResult, g: Generated, bin: binary.Binary, d: JobDefaults) {
+    let p = g.sig.pattern()
+    let name = r.name_for(g, bin)
+    put_text(mut w, "kind", g.kind.names().0)
+    put_text(mut w, "signature", p.styled(r.style, d, name))
+    put_text(mut w, "ida", p.ida(false))
+    if r.style is .Code {
+        let (bytes, mask) = p.code(d.code_wildcard)
+        put_text(mut w, "code_pattern", bytes)
+        put_text(mut w, "mask", mask)
+    }
+    if r.style is .Inline { put_text(mut w, "mask_byte", "0x${std.text.fmt_hex_u64_upper(d.mask_byte.to_u64(), 2)}") }
+    if d.all_formats {
+        let (bytes, mask) = p.code(d.code_wildcard)
+        w.key("formats")
+        w.begin_object()
+        put_text(mut w, "ida", p.ida(false))
+        put_text(mut w, "ida_short", p.ida(true))
+        put_text(mut w, "code", p.styled(.Code, d, .None))
+        put_text(mut w, "code_pattern", bytes)
+        put_text(mut w, "code_mask", mask)
+        put_text(mut w, "inline", p.inline(d.mask_byte, name))
+        put_text(mut w, "inline_array", p.array(d.mask_byte))
+        w.end_object()
+    }
+    put_uint(mut w, "size", p.bytes.len())
+    put_uint(mut w, "wildcards", wildcards(p.mask))
+    put_va(mut w, "", g.va, bin)
+    if bin.file_offset(g.va) is .Some(at) { put_hex(mut w, "file_offset", at) }
+    if bin.section_at(g.va) is .Some(i) { put_text(mut w, "section", bin.sections[i].name) }
+    put_va(mut w, "target_", g.target, bin)
+    if g.symbol(bin) is .Some(s) { put_text(mut w, "symbol", s) }
+    if g.func is .Some(f) {
+        put_va(mut w, "func_", f.start, bin)
+        put_hex(mut w, "func_end_va", f.end)
+        put_uint(mut w, "func_size", f.size())
+        put_text(mut w, "func_bounds_source", f.source.name())
+    }
+    put_uint(mut w, "offset", g.offset)
+    if g.criteria is .Some(c) { put_text(mut w, "criteria", c.name()) }
+    if g.matches is .Some(n) {
+        put_bool(mut w, "unique", n == 1)
+        put_uint(mut w, "match_count", n)
+    }
+    if g.xref is .Some(x) {
+        w.key("xref")
+        w.begin_object()
+        put_va(mut w, "", x.from.from, bin)
+        put_text(mut w, "kind", x.from.kind.name())
+        put_uint(mut w, "insn_len", x.from.insn_len)
+        put_uint(mut w, "disp_offset", x.from.disp_at)
+        put_uint(mut w, "sig_insn_offset", x.lead)
+        if x.from.chunk is .Some(c) {
+            put_va(mut w, "func_", c.entry, bin)
+            put_symbol(mut w, "func_symbol", c.entry, bin)
+        }
+        put_uint(mut w, "refs_checked", x.checked)
+        w.end_object()
+    }
+    if g.note is .Some(note) { put_text(mut w, "note", note) }
+}
+
+priv fn put_match(mut w: json.Writer, m: ScanMatch, bin: binary.Binary) {
+    w.begin_object()
+    put_va(mut w, "", m.va, bin)
+    put_hex(mut w, "file_offset", m.file_offset)
+    put_text(mut w, "section", bin.sections[m.section].name)
+    if m.adjusted is .Some(va) { put_va(mut w, "adjusted_", va, bin) }
+    if m.func is .Some(f) {
+        put_va(mut w, "func_", f, bin)
+        put_symbol(mut w, "func_symbol", f, bin)
+        put_uint(mut w, "func_offset", (m.adjusted ?? m.va).saturating_sub(f))
+    }
+    if m.resolved is .Some(to) {
+        put_va(mut w, "resolved_", to, bin)
+        put_symbol(mut w, "resolved_symbol", to, bin)
+    }
+    w.end_object()
+}
+
+/// Everything `func`, `addr`, `range`, `xref`, `scan` and `batch` print.
+pub fn write_results(c: Cli, command: str, bin: binary.Binary, stats: Stats, results: Vec<JobResult>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = json.Writer.new(c.pretty && c.output is .Json)
+    match c.output {
+        .Json => {
+            w.begin_object()
+            put_bool(mut w, "ok", stats.failed == 0)
+            put_text(mut w, "command", command)
+            put_text(mut w, "binary", bin.path)
+            put_hex(mut w, "image_base", bin.image_base)
+            put_arch(mut w, bin.arch)
+            put_text(mut w, "scope", c.scope)
+            put_text(mut w, "style", c.jobs.style.name())
+            w.key("stats")
+            w.begin_object()
+            put_uint(mut w, "total", stats.total)
+            put_uint(mut w, "succeeded", stats.total - stats.failed)
+            put_uint(mut w, "failed", stats.failed)
+            put_bool(mut w, "indexed", stats.indexed)
+            put_bool(mut w, "avx2", stats.avx2)
+            put_uint(mut w, "scan_bytes", stats.scan_bytes)
+            put_ms(mut w, "load_ms", stats.load_ms)
+            put_ms(mut w, "index_ms", stats.index_ms)
+            put_ms(mut w, "query_ms", stats.query_ms)
+            put_ms(mut w, "elapsed_ms", stats.elapsed_ms)
+            w.end_object()
+            w.key("results")
+            w.begin_array()
+            for r in results { put_result(mut w, r, bin, c.jobs) }
+            w.end_array()
+            w.end_object()
+            w.out.push_str("\n")
+        },
+        .Jsonl => {
+            for r in results {
+                put_result(mut w, r, bin, c.jobs)
+                w.out.push_str("\n")
+            }
+        },
+        .Raw => { for r in results { push_raw(mut w.out, r, c.jobs, bin) } },
+        .Text => {
+            for r in results { push_text(mut w.out, r, c.jobs, bin) }
+            w.out.push_str("--- total=${stats.total} ok=${stats.total - stats.failed} failed=${stats.failed} indexed=${stats.indexed}")
+            w.out.push_str(" elapsed=${std.text.fmt_f64_fixed(stats.elapsed_ms, 3)}ms ---\n")
+        },
+    }
+    std.sys.Stdio.write_out(w.out)?
+}
+
+/// Just the signatures, or the addresses of a scan. Failures leave an empty line and go to stderr.
+priv fn push_raw(mut out: std.bytes.Bytes, r: JobResult, d: JobDefaults, bin: binary.Binary) needs { std.sys.Stdio } {
+    match r.body {
+        .Failed { input, why } => {
+            std.sys.Stdio.eprintln("error [${r.label(bin) ?? "?"}]: $why")
+        },
+        .Sig(g) => {
+            out.push_str(g.sig.pattern().styled(r.style, d, r.name_for(g, bin)))
+        },
+        .Scan(s) => {
+            if s.matches is .Some(matches) {
+                for i in 0..matches.len() { out.push_str("${if i > 0 { " " } else { "" }}0x${hex(matches[i].adjusted ?? matches[i].va)}") }
+            } else {
+                out.push_u64(s.count)
+            }
+        },
+    }
+    out.push_str("\n")
+}
+
+/// What to call a result: its id, else its symbol, else what the job asked for.
+priv fn JobResult.label(r: JobResult, bin: binary.Binary) -> Option<str> {
+    if r.id is .Some(.Number(s)) { return .Some(s.clone()) }
+    if r.id is .Some(.Text(s)) { return .Some(s.clone()) }
+    match r.body {
+        .Failed { input, .. } => input.clone(),
+        .Sig(g) => if g.symbol(bin) is .Some(s) { .Some(s.to_owned()) } else { .None },
+        .Scan(_) => .None,
+    }
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, r: JobResult, d: JobDefaults, bin: binary.Binary) {
+    let label = r.label(bin)
+    let tag = if label is .Some(s) { " [$s]" } else { "" }
+    match r.body {
+        .Failed { why, .. } => { out.push_str("ERR [${label ?? "#${r.index}"}]: $why\n") },
+        .Scan(s) => {
+            out.push_str("SCAN$tag: ${s.count}${if s.truncated { "+" } else { "" }} match(es) for \"${s.sig.pattern().ida(false)}\"\n")
+            if s.matches is .Some(matches) {
+                for m in matches { push_match(mut out, m, bin) }
+            }
+        },
+        .Sig(g) => {
+            let p = g.sig.pattern()
+            out.push_str("${g.kind.names().1} SIG: 0x${hex(g.va)} (rva 0x${hex(bin.rva(g.va))})")
+            if g.offset > 0 { out.push_str(" @ +0x${hex(g.offset)}") }
+            out.push_str("$tag, ${p.bytes.len()} bytes, ${wildcards(p.mask)} wildcards")
+            if g.kind is .Range && g.matches is .Some(n) { out.push_str(", unique=${n == 1}") }
+            if g.xref is .Some(x) {
+                out.push_str(" (ref ${x.from.kind.debug()} @ 0x${hex(x.from.from)}, disp +${x.from.disp_at}, len ${x.from.insn_len}, sig_off +${x.lead})")
+            }
+            let ida = p.ida(false)
+            out.push_str("\n  IDA: \"$ida\"\n")
+            let styled = p.styled(r.style, d, r.name_for(g, bin))
+            if styled != ida { out.push_str("  OUT: $styled\n") }
+            if g.note is .Some(note) { out.push_str("  NOTE: $note\n") }
+        },
+    }
+}
+
+priv fn push_match(mut out: std.bytes.Bytes, m: ScanMatch, bin: binary.Binary) {
+    out.push_str("  0x${hex(m.va)} (rva 0x${hex(bin.rva(m.va))}, off 0x${hex(m.file_offset)}, ${bin.sections[m.section].name})")
+    if m.adjusted is .Some(va) { out.push_str(" -> 0x${hex(va)}") }
+    if m.func is .Some(f) {
+        let name = if bin.symbol_at(f) is .Some(s) { s.name.clone() } else { "sub_${hex(f)}" }
+        out.push_str(" in $name+0x${hex((m.adjusted ?? m.va).saturating_sub(f))}")
+    }
+    if m.resolved is .Some(to) {
+        out.push_str(if bin.symbol_at(to) is .Some(s) { " => ${s.name} (0x${hex(to)})" } else { " => 0x${hex(to)}" })
+    }
+    out.push_str("\n")
+}
+
+/// The binary's metadata as a JSON object.
+pub fn put_info(mut w: json.Writer, bin: binary.Binary, funcs: Functions) {
+    w.begin_object()
+    put_text(mut w, "path", bin.path)
+    put_text(mut w, "format", bin.format.name())
+    put_arch(mut w, bin.arch)
+    put_uint(mut w, "file_size", bin.data.len())
+    put_hex(mut w, "image_base", bin.image_base)
+    put_hex(mut w, "size_of_image", bin.size_of_image)
+    put_hex(mut w, "min_va", bin.min_va)
+    put_hex(mut w, "max_va", bin.max_va)
+    w.key("entry_va")
+    if bin.entry_va is .Some(va) { w.hex(va) } else { w.null() }
+    put_uint(mut w, "section_count", bin.sections.len())
+    put_uint(mut w, "function_count", funcs.entries.len())
+    put_uint(mut w, "pdata_count", bin.pdata.len())
+    put_uint(mut w, "symbol_count", bin.symbols.len())
+    put_uint(mut w, "export_count", export_count(bin))
+    put_uint(mut w, "reloc_count", bin.relocs.len())
+    w.key("sections")
+    w.begin_array()
+    for i in 0..bin.sections.len() {
+        let s = bin.sections[i]
+        w.begin_object()
+        put_uint(mut w, "index", i)
+        put_text(mut w, "name", s.name)
+        put_hex(mut w, "va", s.va)
+        put_hex(mut w, "rva", s.rva)
+        put_hex(mut w, "virtual_size", s.vsize)
+        put_hex(mut w, "file_offset", s.file_offset)
+        put_hex(mut w, "file_len", s.file_len)
+        put_bool(mut w, "executable", s.executable)
+        put_bool(mut w, "readable", s.readable)
+        put_bool(mut w, "writable", s.writable)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn export_count(bin: binary.Binary) -> u64 {
+    let n: u64 = 0
+    for s in bin.symbols { if s.is_export { n += 1 } }
+    n
+}
+
+/// Uppercase hex with at least `width` digits.
+priv fn hex_wide(x: u64, width: u64) -> str { std.text.fmt_hex_u64_upper(x, width) }
+
+pub fn write_info(c: Cli, bin: binary.Binary, funcs: Functions, start: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let w = json.Writer.new(c.pretty && c.output is .Json)
+    if c.output is .Json | .Jsonl {
+        w.begin_object()
+        put_bool(mut w, "ok", true)
+        put_text(mut w, "command", "info")
+        w.key("info")
+        put_info(mut w, bin, funcs)
+        put_ms(mut w, "elapsed_ms", millis(std.perf.now_ns() - start))
+        w.end_object()
+        w.out.push_str("\n")
+    } else {
+        let entry = if bin.entry_va is .Some(va) { "0x${hex(va)}" } else { "none" }
+        w.out.push_str("Path: ${bin.path}\n")
+        w.out.push_str("Format: ${bin.format.debug()} | Arch: ${bin.arch.debug()} | Size: ${bin.data.len()} bytes\n")
+        w.out.push_str("ImageBase: 0x${hex(bin.image_base)} | SizeOfImage: 0x${hex(bin.size_of_image)} | Entry: $entry\n")
+        w.out.push_str("Functions: ${funcs.entries.len()} (pdata: ${bin.pdata.len()}) | Symbols: ${bin.symbols.len()} (exports: ${export_count(bin)}) | Relocs: ${bin.relocs.len()}\n")
+        for s in bin.sections {
+            let pad = std.text.repeat(" ", 12u64.saturating_sub([char for char in s.name.chars()].len()))
+            w.out.push_str("  ${s.name}$pad VA=0x${hex_wide(s.va, 12)} RVA=0x${hex_wide(s.rva, 8)} VSize=0x${hex_wide(s.vsize, 8)}")
+            w.out.push_str(" RawOff=0x${hex_wide(s.file_offset, 8)} RawLen=0x${hex_wide(s.file_len, 8)} ")
+            w.out.push_str("${if s.readable { "R" } else { "-" }}${if s.writable { "W" } else { "-" }}${if s.executable { "X" } else { "-" }}\n")
+        }
+    }
+    std.sys.Stdio.write_out(w.out)?
+}
+
+pub fn write_funcs(c: Cli, bin: binary.Binary, funcs: Functions, start: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let wanted = if c.filter is .Some(f) { std.text.ascii_lower_str(f) } else { "" }
+    let picked: Vec<Chunk> = []
+    for f in funcs.entries {
+        if c.max_funcs > 0 && picked.len() == c.max_funcs { break }
+        if f.size() < c.min_size { continue }
+        let symbol = bin.symbol_at(f.start)
+        if symbol is .None && (c.named_only || c.filter is .Some(_)) { continue }
+        if symbol is .Some(s) && !std.text.ascii_lower_str(s.name).contains(wanted) { continue }
+        picked.push(f)
+    }
+
+    let w = json.Writer.new(c.pretty && c.output is .Json)
+    if c.output is .Json {
+        w.begin_object()
+        put_bool(mut w, "ok", true)
+        put_text(mut w, "command", "funcs")
+        put_text(mut w, "binary", bin.path)
+        put_uint(mut w, "total_functions", funcs.entries.len())
+        put_uint(mut w, "returned", picked.len())
+        w.key("functions")
+        w.begin_array()
+    }
+    for f in picked {
+        match c.output {
+            .Json | .Jsonl => {
+                w.begin_object()
+                put_va(mut w, "", f.start, bin)
+                put_hex(mut w, "end_va", f.end)
+                put_uint(mut w, "size", f.size())
+                put_text(mut w, "source", f.source.name())
+                put_symbol(mut w, "name", f.start, bin)
+                w.end_object()
+                if c.output is .Jsonl { w.out.push_str("\n") }
+            },
+            .Raw => { w.out.push_str("0x${hex(f.start)}\n") },
+            .Text => {
+                w.out.push_str("0x${hex_wide(f.start, 12)}  rva=0x${hex_wide(bin.rva(f.start), 8)}  size=0x${hex(f.size())}  ${f.source.debug()}")
+                if bin.symbol_at(f.start) is .Some(s) { w.out.push_str("  ${s.name}") }
+                w.out.push_str("\n")
+            },
+        }
+    }
+    if c.output is .Json {
+        w.end_array()
+        put_ms(mut w, "elapsed_ms", millis(std.perf.now_ns() - start))
+        w.end_object()
+        w.out.push_str("\n")
+    }
+    if c.output is .Text { w.out.push_str("--- shown ${picked.len()}/${funcs.entries.len()} functions ---\n") }
+    std.sys.Stdio.write_out(w.out)?
+}

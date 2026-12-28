@@ -1,0 +1,142 @@
+/// Decoded code with the operand bytes that change between builds masked out.
+namespace sigmaker
+
+pub struct Stream {
+    pub va: u64
+    pub sig: Sig
+    /// Start of every instruction, then the end of the last one.
+    pub starts: Vec<u64>
+}
+
+pub fn Stream.len(s: Stream) -> u64 { s.sig.bytes.len() }
+
+pub fn Stream.pattern(s: Stream, from: u64, to: u64) -> Pattern {
+    Pattern { bytes: s.sig.bytes[from..to], mask: s.sig.mask[from..to] }
+}
+
+pub fn Stream.cut(s: Stream, from: u64, to: u64) -> Sig {
+    Sig { bytes: s.sig.bytes[from..to].to_vec(), mask: s.sig.mask[from..to].to_vec() }
+}
+
+/// Signature quality, smaller is better: bytes first, then wildcards.
+@derive(Copy, Eq, Ord)
+pub struct Rank {
+    pub size: u64
+    pub wildcards: u64
+}
+
+pub const WORST: Rank = Rank { size: std.u64.MAX, wildcards: std.u64.MAX }
+
+pub fn Stream.rank(s: Stream, from: u64, to: u64) -> Rank {
+    Rank { size: to - from, wildcards: wildcards(s.sig.mask[from..to]) }
+}
+
+/// Which ends a signature may stop at.
+@derive(Copy)
+pub struct Ends {
+    pub min_len: u64
+    /// Any concrete byte may be the last one, otherwise only the last concrete byte of an instruction.
+    pub bytewise: bool = false
+    pub floor: u64 = 0
+    pub cap: u64 = std.u64.MAX
+    /// Only ends that rank better than this.
+    pub beat: Rank = WORST
+}
+
+/// The first allowed end at or past `at_least` for a signature that starts at `start`. It never
+/// decreases as `at_least` grows.
+pub fn Ends.next(e: Ends, s: Stream, start: u64, at_least: u64) -> Option<u64> {
+    let mask: [u8] = s.sig.mask
+    let need = std.num.max(std.num.max(at_least, e.floor), start.saturating_add(e.min_len))
+    // A lone concrete byte carries no signal unless the caller asked for 1-byte signatures.
+    let signal = std.num.min(e.min_len, 2)
+    let k = if e.bytewise { need } else { s.starts.view_of().partition_point { o => o < need } }
+    let last = if e.bytewise { mask.len() } else { s.starts.len() - 1 }
+    while k <= last {
+        let raw = if e.bytewise { k } else { s.starts[k] }
+        let end = start + concrete_end(mask[start..raw])
+        k += 1
+        if end < need || (e.bytewise && end != raw) { continue }
+        let rank = s.rank(start, end)
+        if rank.size - rank.wildcards < signal { continue }
+        return if end <= e.cap && rank < e.beat { .Some(end) } else { .None }
+    }
+    .None
+}
+
+/// Decodes up to `max_bytes` from `va`. Decoding stops at the first undecodable instruction, which
+/// is an error if `exact` is set or if it is the very first one.
+pub fn Stream.decode(
+    bin: binary.Binary, funcs: Functions, va: u64, max_bytes: u64, scope: Option<JumpScope>, mode: MaskMode, exact: bool,
+) -> Stream fails { Fail } {
+    let bits = bin.require_x86()?
+    let code = mapped_code(bin, va)?
+    code = code[..std.num.min(code.len(), max_bytes)]
+    let bytes = code.to_vec()
+    let mask: Vec<u8> = Vec.filled(code.len(), 0xFF)
+    let starts: Vec<u64> = Vec.with_capacity(code.len() / 3 + 2)
+    starts.push(0)
+    let at: u64 = 0
+    while at < code.len() {
+        let i = x86.decode(bits, code, at, va.wrapping_add(at))
+        if i.status != .Ok {
+            if !exact && at > 0 { break }
+            let what = if i.status is .NoMoreBytes { "range ends inside the instruction" } else { "failed to decode instruction" }
+            fail Fail { why: "$what at 0x${hex(va.wrapping_add(at))}" }
+        }
+        let volatile = volatile_bytes(bin, funcs, bits, i, scope, mode)
+        while volatile != 0 {
+            let k = at + volatile.trailing_zeros().to_u64()
+            bytes[k] = 0xCC
+            mask[k] = 0
+            volatile &= volatile - 1
+        }
+        at += i.len
+        starts.push(at)
+    }
+    bytes.truncate(at)
+    mask.truncate(at)
+    Stream { va, sig: Sig { bytes, mask }, starts }
+}
+
+/// Bits of the bytes that an operand field covers.
+priv fn field(at: u64, len: u64) -> u32 { ((1u32 << len.to_u32()) - 1) << at.to_u32() }
+
+/// Bit `k` is set if byte `k` of the instruction should become a wildcard.
+priv fn volatile_bytes(
+    bin: binary.Binary, funcs: Functions, bits: u32, i: x86.Insn, scope: Option<JumpScope>, mode: MaskMode,
+) -> u32 {
+    if mode is .Off { return 0 }
+    let disp = field(i.disp_at, i.disp_len)
+    let imm = field(i.imm_at, i.imm_len) | field(i.imm2_at, i.imm2_len)
+    let out = bin.reloc_mask(i.ip, i.len).to_u32()
+    match i.flow {
+        .Call | .IndirectCall | .IndirectJump => { out |= disp | imm },
+        .Cond | .Jump => {
+            let keep = !i.far && if scope is .Some(s) { funcs.keeps_jump(s, i.target, mode) } else { i.len == 2 }
+            if !keep { out |= disp | imm }
+        },
+        _ => {
+            if has_volatile_disp(bin, bits, i, mode) { out |= disp }
+            if i.imm_len >= 4 && i.imm is .Some(v) && bin.in_image_non_trivial(v) { out |= imm }
+        },
+    }
+    if mode is .Compat && out != 0 && disp | imm != 0 {
+        // SigMakerEx drops everything from the first operand field to the end of the instruction.
+        out |= std.u32.MAX << (disp | imm).trailing_zeros()
+    }
+    // The first byte is opcode or prefix, never an operand.
+    out & ((1u32 << i.len.to_u32()) - 1) & ~1
+}
+
+priv fn has_volatile_disp(bin: binary.Binary, bits: u32, i: x86.Insn, mode: MaskMode) -> bool {
+    // Even when it points outside a partial dump, it's still a distance within the original image.
+    if i.ip_rel { return true }
+    if i.disp_len < 4 || i.fs_gs { return false }
+    let disp = if bits == 32 { i.disp & 0xFFFF_FFFF } else { i.disp }
+    if mode is .Aggressive || bin.in_image_non_trivial(disp) { return true }
+    // x64 MSVC indexes jump tables and global arrays as `[__ImageBase + index + rva]`. That
+    // displacement moves with every build but has no relocation to give it away.
+    mode is .Ex && bin.format is .Pe64 && i.indexed && disp >= 0x1000 && disp < bin.size_of_image
+        && bin.section_at(bin.image_base.wrapping_add(disp)) is .Some(_)
+}

@@ -1,0 +1,233 @@
+/// Function bounds from unwind data, symbols or disassembly.
+namespace sigmaker
+
+/// Ordered by how much the bounds are trusted.
+@derive(Copy, Eq, Ord)
+pub enum Bounds { Pdata, Symbol, Explicit, Heuristic }
+
+/// One contiguous piece of a function. PGO and shrink-wrapping split functions into several.
+@derive(Copy)
+pub struct Chunk {
+    pub start: u64
+    pub end: u64
+    /// Entry of the function the chunk belongs to, `start` for an entry chunk.
+    pub entry: u64
+    pub source: Bounds
+}
+
+/// The code a stream is decoded from, which decides what jumps are stable enough to keep.
+@derive(Copy)
+pub struct JumpScope {
+    pub start: u64
+    pub end: u64
+    pub entry: u64
+}
+
+pub struct Functions {
+    /// Entry chunks, sorted by unique `start`.
+    pub entries: Vec<Chunk> = []
+    /// All chunks with the detached cold ones, sorted by `start`.
+    pub chunks: Vec<Chunk> = []
+    /// Every known code start, unsized symbols included.
+    priv starts: Vec<u64> = []
+}
+
+pub fn Bounds.name(b: Bounds) -> str {
+    match b { .Pdata => "pdata", .Symbol => "symbol", .Explicit => "explicit", .Heuristic => "heuristic" }
+}
+
+pub fn Bounds.debug(b: Bounds) -> str {
+    match b { .Pdata => "Pdata", .Symbol => "Symbol", .Explicit => "Explicit", .Heuristic => "Heuristic" }
+}
+
+pub fn Chunk.size(c: Chunk) -> u64 { if c.end > c.start { c.end - c.start } else { 0 } }
+
+pub fn Chunk.scope(c: Chunk) -> JumpScope { JumpScope { start: c.start, end: c.end, entry: c.entry } }
+
+priv fn Chunk.order(a: Chunk, b: Chunk) -> Ordering {
+    a.start.cmp(b.start).then(a.source.cmp(b.source)).then(a.end.cmp(b.end))
+}
+
+priv fn ascends<T>(xs: [T], in_order: (T, T) -> bool) -> bool {
+    for i in 1..xs.len() { if !in_order(xs[i - 1], xs[i]) { return false } }
+    true
+}
+
+priv fn Chunk.is_entry(c: Chunk) -> bool { c.start == c.entry }
+
+/// How many of the ascending `xs` are at most `x`.
+priv fn count_up_to(xs: [u64], x: u64) -> u64 { xs.partition_point { s => s <= x } }
+
+priv fn has(xs: [u64], x: u64) -> bool {
+    let n = count_up_to(xs, x)
+    n > 0 && xs[n - 1] == x
+}
+
+pub fn Functions.build(bin: binary.Binary) -> Functions {
+    let raw: Vec<Chunk> = Vec.with_capacity(bin.pdata.len())
+    for p in bin.pdata {
+        raw.push(Chunk {
+            start: bin.image_base.wrapping_add(p.begin_rva.to_u64()),
+            end: bin.image_base.wrapping_add(p.end_rva.to_u64()),
+            entry: bin.image_base.wrapping_add(unwind_root(bin, p).to_u64()),
+            source: .Pdata,
+        })
+    }
+    let starts: Vec<u64> = Vec.with_capacity(raw.len() + bin.symbols.len())
+    for c in raw { starts.push(c.start) }
+    for s in bin.symbols {
+        if !s.executable { continue }
+        starts.push(s.va)
+        if s.size is .Some(n) {
+            raw.push(Chunk { start: s.va, end: s.va.saturating_add(n), entry: s.va, source: .Symbol })
+        }
+    }
+    // Linkers emit .pdata in order, so there is often nothing to sort.
+    if !ascends(starts, { a, b => a <= b }) { starts.sort() }
+    starts.dedup()
+    if !ascends(raw, { a, b => a.order(b) != .Greater }) { raw.sort_by { a, b => a.order(b) } }
+
+    let chunks: Vec<Chunk> = Vec.with_capacity(raw.len())
+    for c in raw {
+        let n = chunks.len()
+        if n > 0 {
+            let last = chunks[n - 1]
+            // .pdata wins over any symbol size that overlaps it.
+            if last.source < c.source && c.start < last.end { continue }
+            // Touching pieces of one function are one chunk, but an entry never folds into a cold
+            // piece in front of it, or the function would start at the wrong address.
+            if last.entry == c.entry && c.start <= last.end && (!c.is_entry() || c.start == last.start) {
+                chunks[n - 1].end = std.num.max(last.end, c.end)
+                continue
+            }
+        }
+        chunks.push(c)
+    }
+
+    // A chunk whose claimed entry has no record of its own stands alone.
+    let heads = [c.start for c in chunks if c.is_entry()]
+    for i in 0..chunks.len() {
+        if !chunks[i].is_entry() && !has(heads, chunks[i].entry) { chunks[i].entry = chunks[i].start }
+    }
+    Functions { entries: [c for c in chunks if c.is_entry()], chunks, starts }
+}
+
+/// The contiguous chunk around `va`.
+pub fn Functions.chunk_at(f: Functions, va: u64) -> Option<Chunk> {
+    let n = f.chunks.view_of().partition_point { c => c.start <= va }
+    if n > 0 && va < f.chunks[n - 1].end { .Some(f.chunks[n - 1]) } else { .None }
+}
+
+/// The function that owns `va`, also when `va` lies in a detached cold chunk.
+pub fn Functions.at(f: Functions, va: u64) -> Option<Chunk> {
+    let .Some(c) = f.chunk_at(va) else { return .None }
+    let n = f.entries.view_of().partition_point { e => e.start <= c.entry }
+    if n > 0 && f.entries[n - 1].start == c.entry { .Some(f.entries[n - 1]) } else { .None }
+}
+
+/// The first known code start past `va`.
+pub fn Functions.next_start(f: Functions, va: u64) -> Option<u64> { f.starts.get_cloned(count_up_to(f.starts, va)) }
+
+pub fn Functions.scope_at(f: Functions, va: u64) -> Option<JumpScope> { f.chunk_at(va).map { move c => c.scope() } }
+
+/// Whether a jump to `target` survives a rebuild. The distance to a detached chunk changes with
+/// anything placed in between, so only `Compat` keeps those jumps, like SigMakerEx.
+pub fn Functions.keeps_jump(f: Functions, s: JumpScope, target: u64, mode: MaskMode) -> bool {
+    if target >= s.start && target < s.end { return true }
+    if mode != .Compat { return false }
+    let c = f.chunk_at(target)
+    c is .Some(c) && c.entry == s.entry
+}
+
+/// The function at `va`: explicit size first, then metadata, then disassembly for code that has
+/// none (x64 leaf functions, x86, raw blobs).
+pub fn Functions.resolve(f: Functions, bin: binary.Binary, va: u64, size: Option<u64>, max_bytes: u64) -> Chunk fails { Fail } {
+    if size is .Some(n) {
+        if n == 0 { fail Fail { why: "explicit function size cannot be 0 at 0x${hex(va)}" } }
+        let end = va.wrapping_add(std.num.min(n, mapped_code(bin, va)?.len()))
+        return Chunk { start: va, end, entry: va, source: .Explicit }
+    }
+    if f.at(va) is .Some(c) { c } else { f.discover(bin, va, max_bytes)? }
+}
+
+/// `0x`-less uppercase hex, as every message prints addresses.
+pub fn hex(x: u64) -> str { std.text.fmt_hex_u64_upper(x, 1) }
+
+/// The section bytes from `va` on.
+pub fn mapped_code(bin: binary.Binary, va: u64) -> [u8] fails { Fail } {
+    let code = bin.bytes_at(va)
+    if code.is_empty() { fail Fail { why: "address 0x${hex(va)} is not inside any mapped initialized section" } }
+    code
+}
+
+/// The RVA that chained unwind info (or the bit-0 alias) says the function starts at.
+priv fn unwind_root(bin: binary.Binary, p: binary.Pdata) -> u32 {
+    let chained: u8 = 4 << 3
+    let begin = p.begin_rva
+    let unwind = p.unwind_rva
+    // Bounded because a hostile chain can loop.
+    for _ in 0..16 {
+        let parent = (unwind & ~1).to_u64()
+        if unwind & 1 == 0 {
+            let head = bin.read_rva(parent, 4)
+            if head.is_empty() || head[0] & chained == 0 { break }
+            // The parent record sits after the unwind codes, whose count is padded to even.
+            let codes = head[2].to_u64()
+            parent += 4 + (codes + codes % 2) * 2
+        }
+        let record = bin.read_rva(parent, 12)
+        if record.is_empty() { break }
+        let next = record.load_u32_le(0)
+        if next == 0 || next == begin { break }
+        begin = next
+        unwind = record.load_u32_le(8)
+    }
+    begin
+}
+
+/// Follows forward branches from `va` to find where a function without metadata ends.
+priv fn Functions.discover(f: Functions, bin: binary.Binary, va: u64, max_bytes: u64) -> Chunk fails { Fail } {
+    let bits = bin.require_x86()?
+    let code = mapped_code(bin, va)?
+    if bin.section_at(va) is .Some(i) && !bin.sections[i].executable {
+        fail Fail { why: "address 0x${hex(va)} is in non-executable section '${bin.sections[i].name}' (not a code function)" }
+    }
+    let limit = std.num.min(code.len(), std.num.max(max_bytes, 16))
+    if f.next_start(va) is .Some(next) { limit = std.num.min(limit, next - va) }
+    let hard_end = va.saturating_add(limit)
+
+    // The furthest forward branch target, so an early `ret` in front of it doesn't end the function.
+    let reach = va
+    let end = va
+    let at: u64 = 0
+    while at < limit {
+        let i = x86.decode(bits, code[..limit], at, va.wrapping_add(at))
+        if i.status != .Ok { break }
+        at += i.len
+        end = va.wrapping_add(at)
+        let past = end > reach
+        let forward = i.target > i.ip && i.target < hard_end
+        match i.flow {
+            .Cond => { if forward && i.target.wrapping_sub(va) <= 8192 { reach = std.num.max(reach, i.target) } },
+            .Jump => {
+                // A local forward jump, as opposed to a tail call.
+                if forward && i.target - i.ip <= 4096 && !has(f.starts, i.target) {
+                    reach = std.num.max(reach, i.target)
+                } else if past {
+                    break
+                }
+            },
+            .Return | .IndirectJump => { if past { break } },
+            .Interrupt | .Exception => {
+                if (i.name is .Int3 | .Ud2) && (past || i.ip == va) {
+                    // A trailing int3 is padding, not code.
+                    if i.name is .Int3 && i.ip != va { end = i.ip }
+                    break
+                }
+            },
+            _ => {},
+        }
+    }
+    if end <= va { fail Fail { why: "could not decode a valid function at 0x${hex(va)}" } }
+    Chunk { start: va, end, entry: va, source: .Heuristic }
+}

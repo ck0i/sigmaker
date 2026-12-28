@@ -1,0 +1,743 @@
+/// A command line engine: options are described as data, then parsed, explained and refused like clap 4 does it.
+namespace sigmaker.cli
+
+/// What to print, where, and the exit code to end with.
+pub struct Exit {
+    pub code: u8
+    pub to_stderr: bool
+    pub text: str
+}
+
+@derive(Copy)
+pub struct Term {
+    /// Columns that help is wrapped to: the window width of the first of stdout, stderr and stdin that is a console.
+    /// With no console it is `COLUMNS` if that is a decimal number, else 100. There is no cap.
+    pub width: u64
+    /// Whether text for stdout may carry ANSI colors, see `wants_color`.
+    pub color_out: bool
+    /// Whether text for stderr may carry ANSI colors, see `wants_color`.
+    pub color_err: bool
+}
+
+/// Whether to color a stream, from the environment variables of the same names (`.None` when unset).
+/// A console also needs virtual terminal processing switched on before it gets colored text.
+pub fn wants_color(is_tty: bool, no_color: Option<str>, clicolor_force: Option<str>, clicolor: Option<str>, term: Option<str>, ci: Option<str>) -> bool {
+    if (no_color ?? "") != "" { return false }
+    if (clicolor_force ?? "") != "" { return true }
+    if clicolor is .Some(v) { return v != "0" && is_tty }
+    is_tty && ((term ?? "") != "dumb" || ci.is_some())
+}
+
+pub struct Choice {
+    pub name: str
+    /// Accepted too, but never shown.
+    pub alias: str = ""
+    pub help: str = ""
+}
+
+pub enum Kind {
+    Flag
+    Text
+    /// Text that can't be empty.
+    Path
+    Choice(Vec<Choice>)
+    /// Text that the function finds nothing wrong with.
+    Checked(fn(str) -> Option<str>)
+    Help
+    Version
+}
+
+/// An option, or a positional argument. Texts are ASCII.
+pub struct Arg {
+    pub name: str
+    pub short: str = ""
+    pub kind: Kind = .Flag
+    pub default: str = ""
+    pub help: str
+    /// Replaces `help` in the long help.
+    pub long_help: str = ""
+    pub positional: bool = false
+    /// The last positional can take any number of values, the others need one.
+    pub many: bool = false
+    /// The value may look like an option.
+    pub hyphens: bool = false
+}
+
+pub struct Command {
+    pub name: str
+    pub about: str
+    pub args: Vec<Arg> = []
+}
+
+pub struct App {
+    pub name: str
+    pub version: str
+    pub about: str
+    pub long_about: str
+    /// Options that can stand before and after the command.
+    pub globals: Vec<Arg>
+    pub commands: Vec<Command>
+}
+
+/// The command that was picked and the values of its arguments, with defaults filled in.
+pub struct Matches {
+    pub command: str
+    priv values: Map<str, Vec<str>>
+}
+
+pub fn Matches.all(m: Matches, name: str) -> Vec<str> { m.values.lookup(name) ?? [] }
+
+pub fn Matches.one(m: Matches, name: str) -> Option<str> { m.all(name).get_cloned(0) }
+
+pub fn Matches.has(m: Matches, name: str) -> bool { !m.all(name).is_empty() }
+
+/// Parses `args`, which start after the program's name. `program` is that name as shown in usage lines.
+pub fn App.parse(app: App, args: Vec<str>, program: str, term: Term) -> Matches fails { Exit } {
+    let at: u64 = 0
+    let root = Parser { level: app.root(program), term }
+    let .Some(name) = root.scan(args, mut at)? else {
+        root.settle()?
+        fail root.no_command()
+    }
+    if name == "help" { fail app.explain(args.view_of()[at..], program, term) }
+    let sub = Parser { level: app.level(name, program), term }
+    sub.scan(args, mut at)?
+    sub.settle()?
+    sub.need_positionals()?
+    root.settle()?
+    let values: Map<str, Vec<str>> = Map.new()
+    for i in 0..sub.level.args.len() {
+        let arg = sub.level.args[i]
+        let fallback: Vec<str> = if arg.default.is_empty() { [] } else { [arg.default.clone()] }
+        values.insert(arg.name.clone(), sub.given(arg.name) ?? root.given(arg.name) ?? fallback)
+    }
+    Matches { command: name, values }
+}
+
+/// `help`, and `help` with the names of commands after it.
+priv fn App.explain(app: App, names: [str], program: str, term: Term) -> Exit {
+    let level = app.root(program)
+    for name in names {
+        if !level.has_command(name) {
+            return Parser { level, term }.refuse("unrecognized subcommand '${bad(name)}'", [], true)
+        }
+        level = app.level(name, program)
+    }
+    Parser { level, term }.show_help(true)
+}
+
+/// A command as it is parsed and explained: its own arguments, then the global ones, then the built-in ones.
+priv struct Level {
+    path: str
+    about: str
+    long_about: str = ""
+    version: str = ""
+    args: Vec<Arg>
+    /// How many of `args` are the command's own.
+    own: u64
+    commands: Vec<Command> = []
+    /// Whether `--help` says more than `-h`.
+    long: bool = false
+}
+
+priv fn App.root(app: App, program: str) -> Level {
+    let commands = app.commands.clone()
+    commands.push(help_command())
+    let args = app.globals.clone()
+    args.push(help_flag(true))
+    args.push(Arg { name: "version", short: "V", kind: .Version, help: "Print version" })
+    Level {
+        path: program.clone(),
+        about: app.about.clone(),
+        long_about: app.long_about.clone(),
+        version: "${app.name} ${app.version}\n",
+        own: app.globals.len(),
+        args,
+        commands,
+        long: true,
+    }
+}
+
+priv fn App.level(app: App, name: str, program: str) -> Level {
+    let path = "$program $name"
+    let .Some(command) = app.commands.find({ c => c.name == name }) else {
+        let help = help_command()
+        return Level { path, about: help.about.clone(), own: 1, args: help.args.clone() }
+    }
+    let args = command.args.clone()
+    args.append_cloned(app.globals)
+    let long = args.any({ a => a.explains_choices() })
+    args.push(help_flag(long))
+    Level { path, about: command.about.clone(), own: command.args.len(), args, long }
+}
+
+priv fn help_command() -> Command {
+    Command {
+        name: "help",
+        about: "Print this message or the help of the given subcommand(s)",
+        args: [Arg { name: "command", kind: .Text, positional: true, many: true, help: "Print help for the subcommand(s)" }],
+    }
+}
+
+priv fn help_flag(long: bool) -> Arg {
+    Arg {
+        name: "help",
+        short: "h",
+        kind: .Help,
+        help: if long { "Print help (see more with '--help')" } else { "Print help" },
+        long_help: "Print help (see a summary with '-h')",
+    }
+}
+
+priv fn Level.find(l: Level, name: str) -> Option<u64> { l.args.find_index({ a => !a.positional && a.name == name }) }
+
+priv fn Level.has_command(l: Level, name: str) -> bool { l.commands.any({ c => c.name == name }) }
+
+priv fn Arg.takes_value(a: Arg) -> bool { !(a.kind is .Flag | .Help | .Version) }
+
+priv fn Arg.choices(a: Arg) -> Vec<Choice> { if a.kind is .Choice(all) { all.clone() } else { [] } }
+
+priv fn Arg.explains_choices(a: Arg) -> bool { a.choices().any({ c => !c.help.is_empty() }) }
+
+/// `NAME`, ` <NAME>` after an option, or nothing for a flag.
+priv fn Arg.value(a: Arg, required: bool) -> str {
+    if !a.takes_value() { return "" }
+    let name = a.name.replace("-", "_").upper()
+    if !a.positional { return " <$name>" }
+    let dots = if a.many { "..." } else { "" }
+    if required || !a.many { "<$name>$dots" } else { "[$name]$dots" }
+}
+
+priv fn Arg.label(a: Arg) -> str { if a.positional { a.value(false) } else { "--${a.name}${a.value(false)}" } }
+
+/// The usage line without its title. It names the arguments in `used`, or stands for all of them when there are none.
+/// `group` lists every argument of the command as alternatives.
+priv fn Level.usage(l: Level, used: Vec<u64>, group: bool) -> str {
+    let s = literal(l.path)
+    if used.is_empty() && l.args.any({ a => a.kind is .Help }) { s.push(" [OPTIONS]") }
+    for i in used {
+        let a = l.args[i]
+        if a.positional || (group && i < l.own) { continue }
+        s.push(" ${literal("--${a.name}")}${a.value(true)}")
+    }
+    if group {
+        let names: Vec<str> = []
+        for a in l.args.view_of()[..l.own] { names.push(if a.positional { a.name.upper() } else { a.label() }) }
+        s.push(" <${std.text.join(names, "|")}>")
+    } else {
+        for i in 0..l.args.len() {
+            if l.args[i].positional { s.push(" ${l.args[i].value(used.contains(i))}") }
+        }
+    }
+    if !l.commands.is_empty() { s.push(" <COMMAND>") }
+    s
+}
+
+priv struct Given {
+    arg: u64
+    values: Vec<str>
+}
+
+priv struct Parser {
+    level: Level
+    term: Term
+    /// In the order they were first seen.
+    seen: Vec<Given> = []
+    /// Whether one of the command's own arguments was seen.
+    group: bool = false
+    /// Its values are only looked at when the next argument starts, so an error there can come first.
+    pending: Option<Given> = .None
+}
+
+/// Reads arguments from `at` on, up to the name of a command.
+priv fn Parser.scan(mut p: Parser, args: Vec<str>, mut at: u64) -> Option<str> fails { Exit } {
+    let waiting: Option<u64> = .None
+    let trailing = false
+    let position: u64 = 0
+    while at < args.len() {
+        let arg = args[at].clone()
+        at += 1
+        if !trailing {
+            if waiting.is_none() && p.level.has_command(arg) { return .Some(arg) }
+            let hyphens = if waiting is .Some(i) { p.level.args[i].hyphens } else { false }
+            if !hyphens && arg == "--" {
+                trailing = true
+                continue
+            }
+            if !hyphens && arg.starts_with("-") && arg.len() > 1 {
+                waiting = if arg.starts_with("--") { p.long(arg[2..], args.view_of()[at..])? } else { p.shorts(arg)? }
+                continue
+            }
+            if waiting is .Some(i) {
+                p.pending = .Some(Given { arg: i, values: [arg] })
+                waiting = .None
+                continue
+            }
+        }
+        position = p.place(arg, position, trailing)?
+    }
+    .None
+}
+
+/// Takes `arg` as the positional at `position` and answers the next position.
+priv fn Parser.place(mut p: Parser, arg: str, position: u64, trailing: bool) -> u64 fails { Exit } {
+    let i = p.level.args.find_index({ a => a.positional }).unwrap_or(0) + position
+    if i >= p.level.args.len() || !p.level.args[i].positional {
+        p.settle_quietly()
+        fail p.misplaced(arg, trailing)
+    }
+    let continues = if p.pending is .Some(g) { g.arg == i } else { false }
+    if !continues { p.settle()? }
+    let given = p.pending.take() ?? Given { arg: i, values: [] }
+    given.values.push(arg.clone())
+    p.pending = .Some(given)
+    if p.level.args[i].many { position } else { position + 1 }
+}
+
+priv fn Parser.misplaced(p: Parser, arg: str, trailing: bool) -> Exit {
+    if p.level.commands.is_empty() { return p.refuse("unexpected argument '${bad(arg)}' found", [], true) }
+    if trailing && p.level.has_command(arg) {
+        let tip = "subcommand '${good(arg)}' exists; to use it, remove the '${bad("--")}' before it"
+        return p.refuse("unexpected argument '${bad(arg)}' found", [tip], true)
+    }
+    let near = similar(arg, p.level.commands.map({ c => c.name.clone() })).map({ c => "'${good(c)}'" })
+    let tips: Vec<str> = []
+    if near.len() == 1 { tips.push("a similar subcommand exists: ${near[0]}") }
+    if near.len() > 1 { tips.push("some similar subcommands exist: ${std.text.join(near, ", ")}") }
+    p.refuse("unrecognized subcommand '${bad(arg)}'", tips, true)
+}
+
+/// Reads what follows `--`. Answers the option that waits for its value in the next argument.
+priv fn Parser.long(mut p: Parser, text: str, rest: [str]) -> Option<u64> fails { Exit } {
+    let end = text.find("=") ?? text.len()
+    let name = text[..end]
+    let value: Option<str> = if end < text.len() { .Some(text[end + 1..].clone()) } else { .None }
+    let .Some(i) = p.level.find(name) else {
+        p.settle_quietly()
+        fail p.unknown_long(name, rest)
+    }
+    if value is .Some(v) && !p.level.args[i].takes_value() {
+        let used = p.used()
+        if !used.contains(i) { used.push(i) }
+        let usage = p.level.usage(used, p.group)
+        fail p.refuse_with("unexpected value '${bad(v)}' for '${literal(p.level.args[i].label())}' found; no more were expected", [], usage)
+    }
+    p.start(i, move value, true)?
+}
+
+/// Reads a group of short options like `-vojson`.
+priv fn Parser.shorts(mut p: Parser, arg: str) -> Option<u64> fails { Exit } {
+    let at: u64 = 1
+    while at < arg.len() {
+        let end = at + std.text.decode_char(arg, at).len
+        let c = arg[at..end]
+        let .Some(i) = p.level.args.find_index({ a => a.short == c }) else {
+            p.settle_quietly()
+            let tips: Vec<str> = if p.level.commands.is_empty() { [as_value("-$c")] } else { [] }
+            fail p.refuse("unexpected argument '${bad("-$c")}' found", tips, true)
+        }
+        if p.level.args[i].takes_value() {
+            let rest = arg[end..]
+            let from = if rest.starts_with("=") { end + 1 } else { end }
+            let value: Option<str> = if rest.is_empty() { .None } else { .Some(arg[from..].clone()) }
+            return p.start(i, move value, false)?
+        }
+        p.start(i, .None, false)?
+        at = end
+    }
+    .None
+}
+
+priv fn as_value(arg: str) -> str { "to pass '${bad(arg)}' as a value, use '${good("-- $arg")}'" }
+
+priv fn Parser.unknown_long(mut p: Parser, name: str, rest: [str]) -> Exit {
+    let tips: Vec<str> = []
+    if similar_option(p.level.args, name) is .Some(near) {
+        if p.level.find(near) is .Some(i) { p.mark(i) }
+        tips.push("a similar argument exists: '${good("--$near")}'")
+    } else if p.level.commands.is_empty() {
+        tips.push(as_value("--$name"))
+    } else {
+        for word in rest {
+            let .Some(command) = p.level.commands.find({ c => c.name == word && c.name != "help" }) else { continue }
+            let .Some(near) = similar_option(command.args, name) else { continue }
+            tips.push("'${good("$word --$near")}' exists")
+            break
+        }
+    }
+    p.refuse_with("unexpected argument '${bad("--$name")}' found", tips, p.level.usage(p.used(), false))
+}
+
+priv fn similar_option(args: Vec<Arg>, name: str) -> Option<str> {
+    nearest(name, args.filter({ a => !a.positional }).map({ a => a.name.clone() }))
+}
+
+priv fn Parser.start(mut p: Parser, i: u64, move value: Option<str>, long: bool) -> Option<u64> fails { Exit } {
+    p.settle()?
+    match p.level.args[i].kind {
+        .Help => fail p.show_help(long),
+        .Version => fail p.exit(p.level.version, 0),
+        .Flag => p.take(i, ["true"])?,
+        _ => {
+            let .Some(v) = value else {
+                p.pending = .Some(Given { arg: i, values: [] })
+                return .Some(i)
+            }
+            p.take(i, [v])?
+        }
+    }
+    .None
+}
+
+/// Checks and keeps the values that were waiting.
+priv fn Parser.settle(mut p: Parser) fails { Exit } {
+    if p.pending.take() is .Some(g) { p.take(g.arg, g.values)? }
+}
+
+/// For when a worse error is already known.
+priv fn Parser.settle_quietly(mut p: Parser) {
+    p.settle() ?? ()
+}
+
+priv fn Parser.take(mut p: Parser, i: u64, values: Vec<str>) fails { Exit } {
+    let arg = p.level.args[i].clone()
+    if values.is_empty() { fail p.refuse_value(arg, "") }
+    let before = p.seen.find_index({ g => g.arg == i })
+    if before is .Some(n) && !arg.many {
+        p.seen.try_remove(n)
+        fail p.refuse("the argument '${bad(arg.label())}' cannot be used multiple times", [], true)
+    }
+    let n = p.mark(i)
+    for v in values {
+        match arg.kind {
+            .Path if v.is_empty() => fail p.refuse_value(arg, v),
+            .Choice(all) => {
+                if !all.any({ c => c.answers(v) }) { fail p.refuse_value(arg, v) }
+            }
+            .Checked(check) => {
+                if check(v) is .Some(why) {
+                    fail p.refuse("invalid value '${bad(v)}' for '${literal(arg.label())}': $why", [], false)
+                }
+            }
+            _ => {}
+        }
+        p.seen[n].values.push(v.clone())
+    }
+}
+
+/// Whether `v` is one of the names of this choice.
+pub fn Choice.answers(c: Choice, v: str) -> bool { c.name == v || (c.alias == v && !v.is_empty()) }
+
+/// Notes that an argument was seen and answers its place in `seen`.
+priv fn Parser.mark(mut p: Parser, i: u64) -> u64 {
+    if i < p.level.own { p.group = true }
+    if p.seen.find_index({ g => g.arg == i }) is .Some(n) { return n }
+    p.seen.push(Given { arg: i, values: [] })
+    p.seen.len() - 1
+}
+
+priv fn Parser.used(p: Parser) -> Vec<u64> { p.seen.map({ g => g.arg }) }
+
+priv fn Parser.given(p: Parser, name: str) -> Option<Vec<str>> {
+    if p.seen.find({ g => p.level.args[g.arg].name == name }) is .Some(g) { .Some(g.values) } else { .None }
+}
+
+priv fn Parser.need_positionals(p: Parser) fails { Exit } {
+    let used = p.used()
+    let what = "the following required arguments were not provided:"
+    let missing = false
+    for i in 0..p.level.args.len() {
+        let a = p.level.args[i]
+        if !a.positional || a.many || used.contains(i) { continue }
+        missing = true
+        used.push(i)
+        what.push("\n  ${good(a.label())}")
+    }
+    if missing { fail p.refuse_with(what, [], p.level.usage(used, false)) }
+}
+
+priv fn Parser.no_command(p: Parser) -> Exit {
+    if p.seen.is_empty() { return p.exit(p.level.help(false, p.term.width), 2) }
+    let names = p.level.commands.map({ c => good(c.name) })
+    p.refuse("'${bad(p.level.path)}' requires a subcommand but one was not provided\n  [subcommands: ${std.text.join(names, ", ")}]", [], true)
+}
+
+priv fn Parser.refuse_value(p: Parser, arg: Arg, v: str) -> Exit {
+    let what = "invalid value '${bad(v)}' for '${literal(arg.label())}'"
+    if v.is_empty() { what = "a value is required for '${bad(arg.label())}' but none was supplied" }
+    let names = arg.choices().map({ c => c.name.clone() })
+    let tips: Vec<str> = []
+    if !names.is_empty() {
+        what.push("\n  [possible values: ${std.text.join(names.map({ n => good(n) }), ", ")}]")
+        if nearest(v, names) is .Some(near) { tips.push("a similar value exists: '${good(near)}'") }
+    }
+    p.refuse(what, tips, false)
+}
+
+/// An error, with the usage line that stands for all arguments if `usage` is set.
+priv fn Parser.refuse(p: Parser, what: str, tips: Vec<str>, usage: bool) -> Exit {
+    p.refuse_with(what, tips, if usage { p.level.usage([], false) } else { "" })
+}
+
+priv fn Parser.refuse_with(p: Parser, what: str, tips: Vec<str>, usage: str) -> Exit {
+    let s = "${paint("1m\x1b[31", "error:")} $what"
+    if !tips.is_empty() { s.push("\n") }
+    for tip in tips { s.push("\n  ${good("tip:")} $tip") }
+    if !usage.is_empty() { s.push("\n\n${title("Usage:")} $usage") }
+    if p.level.find("help").is_some() { s.push("\n\nFor more information, try '${literal("--help")}'.") }
+    s.push("\n")
+    p.exit(s, 2)
+}
+
+priv fn Parser.show_help(p: Parser, long: bool) -> Exit { p.exit(p.level.help(long, p.term.width), 0) }
+
+priv fn Parser.exit(p: Parser, styled: str, code: u8) -> Exit {
+    let to_stderr = code != 0
+    let color = if to_stderr { p.term.color_err } else { p.term.color_out }
+    Exit { code, to_stderr, text: if color { styled.clone() } else { plain(styled) } }
+}
+
+/// The names more than 70% similar to `v`, the most similar last.
+priv fn similar(v: str, names: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    let scores: Vec<f64> = []
+    for name in names {
+        let score = jaro(v, name)
+        if score <= 0.7 { continue }
+        let at = scores.find_index({ s => s > score }) ?? scores.len()
+        scores.insert(at, score) ?? ()
+        found.insert(at, name.clone()) ?? ()
+    }
+    found
+}
+
+priv fn nearest(v: str, names: Vec<str>) -> Option<str> {
+    let found = similar(v, names)
+    (try found.pop()).ok()
+}
+
+/// Jaro similarity, from 0 to 1.
+priv fn jaro(a: str, b: str) -> f64 {
+    let xs = [c for c in a.chars()]
+    let ys = [c for c in b.chars()]
+    let range = std.num.max(std.num.max(xs.len(), ys.len()) / 2, 1) - 1
+    let taken = Vec.filled(ys.len(), false)
+    let matched: Vec<std.text.Char> = []
+    for i in 0..xs.len() {
+        let from = if i > range { i - range } else { 0 }
+        for j in from..std.num.min(ys.len(), i + range + 1) {
+            if taken[j] || ys[j] != xs[i] { continue }
+            taken[j] = true
+            matched.push(xs[i])
+            break
+        }
+    }
+    if matched.is_empty() { return 0.0 }
+    let swapped: u64 = 0
+    let next: u64 = 0
+    for j in 0..ys.len() {
+        if !taken[j] { continue }
+        if matched[next] != ys[j] { swapped += 1 }
+        next += 1
+    }
+    let m = matched.len().to_f64()
+    (m / xs.len().to_f64() + m / ys.len().to_f64() + (matched.len() - swapped / 2).to_f64() / m) / 3.0
+}
+
+/// One entry in a section of the help.
+priv struct Row {
+    head: str
+    /// Columns that `head` takes.
+    width: u64
+    about: str
+    /// Notes in brackets.
+    specs: Vec<str> = []
+    /// Choices to explain one by one.
+    choices: Vec<Choice> = []
+}
+
+/// The help page, `full` for `--help` and brief for `-h`.
+priv fn Level.help(l: Level, full: bool, width: u64) -> str {
+    let long = full && l.long
+    let s = ""
+    push_wrapped(mut s, if long && !l.long_about.is_empty() { l.long_about } else { l.about }, width, 0, 0)
+    s.push("\n\n${title("Usage:")} ${l.usage([], false)}")
+    let commands = l.commands.map({ c => Row { head: literal(c.name), width: c.name.len(), about: c.about.clone() } })
+    push_section(mut s, "Commands:", commands, false, width)
+    let positionals = l.args.filter({ a => a.positional }).map({ a => a.row(long) })
+    push_section(mut s, "Arguments:", positionals, long, width)
+    push_section(mut s, "Options:", l.options().map({ a => a.row(long) }), long, width)
+    s.push("\n")
+    s
+}
+
+/// Options in help order: a command's own and the global ones interleaved, the built-in ones last.
+priv fn Level.options(l: Level) -> Vec<Arg> {
+    let keyed: Vec<(u64, str, u64)> = []
+    let n: u64 = 0
+    for i in 0..l.args.len() {
+        let a = l.args[i]
+        if i == l.own { n = 0 }
+        if a.positional { continue }
+        let at = if a.kind is .Help | .Version { std.u64.MAX } else { n }
+        keyed.push((at, if a.short.is_empty() { a.name.clone() } else { a.short.lower() }, i))
+        n += 1
+    }
+    keyed.sort()
+    keyed.map({ k => l.args[k.2].clone() })
+}
+
+priv fn Arg.row(a: Arg, long: bool) -> Row {
+    let explain = long && a.explains_choices()
+    let specs: Vec<str> = []
+    if !a.default.is_empty() { specs.push("[default: ${a.default}]") }
+    let names = a.choices().map({ c => c.name.clone() })
+    if !names.is_empty() && !explain { specs.push("[possible values: ${std.text.join(names, ", ")}]") }
+    let about = if long && !a.long_help.is_empty() { a.long_help.clone() } else { a.help.clone() }
+    let choices: Vec<Choice> = if explain { a.choices() } else { [] }
+    if a.positional { return Row { head: a.label(), width: a.label().len(), about, specs, choices } }
+    let short = if a.short.is_empty() { "    " } else { "${literal("-${a.short}")}, " }
+    Row { head: "$short${literal("--${a.name}")}${a.value(false)}", width: a.label().len() + 4, about, specs, choices }
+}
+
+priv fn push_section(mut s: str, name: str, rows: Vec<Row>, long: bool, width: u64) {
+    if rows.is_empty() { return }
+    s.push("\n\n${title(name)}")
+    let longest: u64 = 2
+    for r in rows { longest = std.num.max(longest, r.width) }
+    let taken = longest + 4
+    // Texts go below their heads once the heads leave too little room for one of them.
+    let below = long || rows.any({ r =>
+        let need = r.about.len() + std.text.join(r.specs, " ").len()
+        width >= taken && need > width - taken && taken * 5 > width * 2
+    })
+    let indent = if below { 10 } else { taken }
+    let room = if width > indent { width - indent } else { 0 }
+    for i in 0..rows.len() {
+        let r = rows[i]
+        s.push(if long && i > 0 { "\n\n  " } else { "\n  " })
+        s.push(r.head)
+        if below { push_newline(mut s, indent) } else { push_spaces(mut s, longest + 2 - r.width) }
+        let about = r.about.clone()
+        if !long && !r.specs.is_empty() { about.push(" ${std.text.join(r.specs, " ")}") }
+        push_wrapped(mut s, about, room, indent, 0)
+        if !long { continue }
+        if !r.choices.is_empty() { push_choices(mut s, r.choices, width) }
+        if !r.specs.is_empty() { push_wrapped(mut s, "\n\n${std.text.join(r.specs, "\n")}", room, indent, 0) }
+    }
+}
+
+priv fn push_choices(mut s: str, choices: Vec<Choice>, width: u64) {
+    let longest: u64 = 0
+    for c in choices { longest = std.num.max(longest, c.name.len()) }
+    s.push("\n")
+    push_newline(mut s, 10)
+    s.push("Possible values:")
+    for c in choices {
+        push_newline(mut s, 10)
+        s.push("- ${literal(c.name)}")
+        let about = ": "
+        push_spaces(mut about, longest - c.name.len())
+        about.push(c.help)
+        push_wrapped(mut s, about, if width > 12 { width - 12 } else { std.u64.MAX }, 12, c.name.len())
+    }
+}
+
+/// Appends `text`, whose first line already has `column` columns filled. Every line break indents the next line.
+priv fn push_wrapped(mut s: str, text: str, width: u64, indent: u64, column: u64) {
+    let filled = column
+    let lines = text.split("\n")
+    for n in 0..lines.len() {
+        if n > 0 {
+            push_newline(mut s, indent)
+            filled = 0
+        }
+        let first = filled == 0
+        let gap: u64 = 0
+        for word in lines[n].split(" ") {
+            if !word.is_empty() {
+                if !first && width < filled + gap + word.len() {
+                    push_newline(mut s, indent)
+                    filled = 0
+                } else {
+                    push_spaces(mut s, gap)
+                    filled += gap
+                }
+                s.push(word)
+                filled += word.len()
+                first = false
+                gap = 0
+            }
+            gap += 1
+        }
+    }
+}
+
+priv fn push_newline(mut s: str, indent: u64) {
+    s.push("\n")
+    push_spaces(mut s, indent)
+}
+
+priv fn push_spaces(mut s: str, n: u64) {
+    for _ in 0..n { s.push(" ") }
+}
+
+priv fn paint(code: str, s: str) -> str { "\x1b[${code}m$s\x1b[0m" }
+
+priv fn title(s: str) -> str { paint("1m\x1b[4", s) }
+
+priv fn literal(s: str) -> str { paint("1", s) }
+
+priv fn good(s: str) -> str { paint("32", s) }
+
+priv fn bad(s: str) -> str { paint("33", s) }
+
+@derive(Copy, Eq)
+priv enum Escape { Ground, Start, Middle, Csi, Osc, Dcs, DcsParam, DcsMiddle, Other }
+
+/// `styled` without escape sequences and control characters, white space excepted. Arguments quoted in an error can
+/// hold any of them. White space inside a sequence is kept, along with the text after it.
+priv fn plain(styled: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(styled.len())
+    let state = Escape.Ground
+    let printing = false
+    let bytes: [u8] = styled
+    for c in bytes {
+        let from = if printing { Escape.Ground } else { state }
+        let next = from.after(c)
+        let shown = match c {
+            '\t' | '\n' | '\r' | 0x0C => from is .Ground | .Start | .Middle | .Csi,
+            _ => from == .Ground && ((c >= ' ' && c < 0x7F) || c >= 0xC2 || (printing && c >= 0x80)),
+        }
+        if !printing || next != .Ground || c == 0x18 || c == 0x1A || c >= 0xC2 { state = next }
+        if shown { out.push_byte(c) }
+        printing = shown
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn Escape.after(e: Escape, c: u8) -> Escape {
+    if c == 0x18 || c == 0x1A { return .Ground }
+    if c == 0x1B { return .Start }
+    match e {
+        .Start => match c {
+            '[' => .Csi,
+            ']' => .Osc,
+            'P' => .Dcs,
+            'X' | '^' | '_' => .Other,
+            _ => if c < ' ' || c >= 0x7F { e } else { Escape.Middle.after(c) },
+        },
+        .Middle => if c >= '0' && c < 0x7F { .Ground } else if c >= ' ' && c < '0' { .Middle } else { e },
+        .Csi => if c >= '@' && c < 0x7F { .Ground } else { e },
+        .Osc => if c == 0x07 { .Ground } else { e },
+        .Dcs | .DcsParam | .DcsMiddle => match c {
+            x if x < ' ' || x >= 0x7F => e,
+            x if x < '0' => .DcsMiddle,
+            x if x < '<' && e != .DcsMiddle => .DcsParam,
+            x if x < '@' && e == .Dcs => .DcsParam,
+            _ => .Other,
+        },
+        .Other => if c == 0x9C { .Ground } else { e },
+        .Ground => e,
+    }
+}
