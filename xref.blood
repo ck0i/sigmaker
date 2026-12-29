@@ -53,10 +53,13 @@ struct Span {
 }
 
 struct Finder {
-    /// Sorted.
+    /// Sorted unique targets.
     targets: Vec<u64>
-    /// Bitmap over the low 16 bits of the targets. It rejects nearly every candidate without a search.
+    /// Bitmap over the low 16 bits of the targets.
     low: Vec<u64>
+    min_to: u64
+    span: u64
+    single: bool
     is_32: bool
     /// The widest kind wanted. 32-bit code has no RIP-relative operands.
     max: XrefKind
@@ -66,9 +69,25 @@ struct Finder {
 /// unverified so that a hot target doesn't disassemble thousands of callers when the first few do.
 pub fn RawXrefs.find(bin: binary.Binary, targets: Vec<u64>, max: XrefKind) -> RawXrefs needs { std.tasks.Tasks } {
     let .Some(bits) = bin.bits() else { return RawXrefs {} }
-    let f = Finder { targets: targets.clone(), low: Vec.filled(1024, 0), is_32: bits == 32, max: if bits == 32 { std.num.min(max, .Cond) } else { max } }
-    f.targets.sort()
-    for t in f.targets { f.low[(t & 0xFFFF) >> 6] |= 1u64 << (t & 63) }
+    if targets.is_empty() { return RawXrefs {} }
+    let sorted = targets.clone()
+    sorted.sort()
+    sorted.dedup()
+    let min_to = sorted[0]
+    let span = sorted[sorted.len() - 1] - min_to
+    let low = Vec.filled(1024, 0u64)
+    for t in sorted { low[(t & 0xFFFF) >> 6] |= 1u64 << (t & 63) }
+    let f = Finder {
+        single: sorted.len() == 1, targets: sorted, low, min_to, span,
+        is_32: bits == 32, max: if bits == 32 { std.num.min(max, .Cond) } else { max },
+    }
+
+    let exec_total: u64 = 0
+    for i in 0..bin.sections.len() {
+        if bin.sections[i].executable { exec_total += bin.sections[i].file_len }
+    }
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    let chunk = std.num.clamp(div_up(exec_total, width * 4), 256 * 1024, SPAN)
 
     let spans: Vec<Span> = []
     for i in 0..bin.sections.len() {
@@ -76,8 +95,8 @@ pub fn RawXrefs.find(bin: binary.Binary, targets: Vec<u64>, max: XrefKind) -> Ra
         let n = bin.sections[i].file_len
         let from: u64 = 0
         while from < n {
-            spans.push(Span { section: i, from, to: std.num.min(from + SPAN, n) })
-            from += SPAN
+            spans.push(Span { section: i, from, to: std.num.min(from + chunk, n) })
+            from += chunk
         }
     }
     let found = std.tasks.par_map_dynamic(spans, 1) { s =>
@@ -98,27 +117,220 @@ pub fn RawXrefs.to(x: RawXrefs, target: u64) -> [RawXref] {
     hits[hits.partition_point { h => h.to < target }..hits.partition_point { h => h.to <= target }]
 }
 
+/// Target-agnostic branch index (`call`/`jmp`/`jcc` pointing inside the image) for persistent `serve` mode.
+pub struct XrefIndex {
+    priv min_va: u64
+    priv max_va: u64
+    /// 256 hash buckets by `(to >> 4) & 0xFF`, each sorted by `(to, rank, at)`.
+    priv offsets: Vec<u32>
+    priv hits: Vec<RawXref>
+}
+
+pub fn XrefIndex.build(bin: binary.Binary) -> XrefIndex needs { std.tasks.Tasks } {
+    let .Some(bits) = bin.bits() else {
+        return XrefIndex { min_va: 0, max_va: 0, offsets: Vec.filled(257, 0), hits: [] }
+    }
+    let min_va = bin.min_va
+    let max_va = bin.max_va
+    let is_32 = bits == 32
+    let exec_total: u64 = 0
+    for i in 0..bin.sections.len() {
+        if bin.sections[i].executable { exec_total += bin.sections[i].file_len }
+    }
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    let chunk = std.num.clamp(div_up(exec_total, width * 4), 256 * 1024, SPAN)
+    let spans: Vec<Span> = []
+    for i in 0..bin.sections.len() {
+        if !bin.sections[i].executable { continue }
+        let n = bin.sections[i].file_len
+        let from: u64 = 0
+        while from < n {
+            spans.push(Span { section: i, from, to: std.num.min(from + chunk, n) })
+            from += chunk
+        }
+    }
+    let span_max = max_va.saturating_sub(min_va)
+    let parts = std.tasks.par_map_dynamic(spans, 1) { s =>
+        let sec = bin.sections[s.section]
+        scan_all_branches(bin.section_bytes(sec), sec.va, s.from, s.to, min_va, span_max, is_32)
+    }
+
+    // Partition into 256 buckets and sort each bucket in parallel.
+    let counts: Vec<u32> = Vec.filled(256, 0)
+    for part in parts {
+        for h in part { counts[(h.to >> 4) & 255] += 1 }
+    }
+    let buckets: Vec<Vec<RawXref>> = [Vec.with_capacity(counts[b].to_u64()) for b in 0..256]
+    for part in move parts {
+        for h in part { buckets[(h.to >> 4) & 255].push(h) }
+    }
+    let sorted_buckets = std.tasks.par_map_dynamic([b for b in 0..256u64], 4) { b =>
+        let v = buckets[b].clone()
+        v.sort_by { a, b => a.to.cmp(b.to).then(a.rank().cmp(b.rank())).then(a.at.cmp(b.at)) }
+        v
+    }
+    let offsets: Vec<u32> = Vec.with_capacity(257)
+    let total: u64 = 0
+    for b in 0..256 {
+        offsets.push(total.to_u32())
+        total += sorted_buckets[b].len()
+    }
+    offsets.push(total.to_u32())
+    let hits: Vec<RawXref> = Vec.with_capacity(total)
+    for v in move sorted_buckets { hits.append_move(move v) }
+    XrefIndex { min_va, max_va, offsets, hits }
+}
+
+pub fn XrefIndex.covers(x: XrefIndex, targets: [u64], max: XrefKind) -> bool {
+    if max > .Cond { return false }
+    for t in targets {
+        if t < x.min_va || t >= x.max_va { return false }
+    }
+    true
+}
+
+pub fn XrefIndex.to(x: XrefIndex, target: u64) -> [RawXref] {
+    let b = (target >> 4) & 255
+    let lo = x.offsets[b].to_u64()
+    let hi = x.offsets[b + 1].to_u64()
+    let slice: [RawXref] = x.hits[lo..hi]
+    slice[slice.partition_point { h => h.to < target }..slice.partition_point { h => h.to <= target }]
+}
+
+@overflow(wrap)
+priv fn scan_all_branches(data: [u8], va: u64, from: u64, to: u64, min_va: u64, span_max: u64, is_32: bool) -> Vec<RawXref> {
+    let out: Vec<RawXref> = []
+    let i = from
+    let v_fe = splat(0xFE)
+    let v_e8 = splat(0xE8)
+    let v_0f = splat(0x0F)
+    let v_f0 = splat(0xF0)
+    let v_80 = splat(0x80)
+    let safe = std.num.min(to, data.len().saturating_sub(6))
+    while i + 64 <= safe {
+        let v0 = std.simd.u8x32.load_slice(data, i)
+        let v1 = std.simd.u8x32.load_slice(data, i + 32)
+        let n0 = std.simd.u8x32.load_slice(data, i + 1)
+        let n1 = std.simd.u8x32.load_slice(data, i + 33)
+        let bm = (((v0 & v_fe) == v_e8).bitmask().to_u64()) | (((v1 & v_fe) == v_e8).bitmask().to_u64() << 32)
+        while bm != 0 {
+            let at = i + bm.trailing_zeros()
+            bm &= bm - 1
+            let rel = data.load_u32_le(at + 1).to_i32().to_i64().to_u64()
+            let t = va + at + 5 + rel
+            if is_32 { t &= 0xFFFF_FFFF }
+            if t - min_va < span_max {
+                out.push(RawXref { to: t, at: va + at, kind: if data[at] == 0xE8 { .Call } else { .Jump } })
+            }
+        }
+        let jm = (((v0 == v_0f) & ((n0 & v_f0) == v_80)).bitmask().to_u64()) | (((v1 == v_0f) & ((n1 & v_f0) == v_80)).bitmask().to_u64() << 32)
+        while jm != 0 {
+            let at = i + jm.trailing_zeros()
+            jm &= jm - 1
+            let rel = data.load_u32_le(at + 2).to_i32().to_i64().to_u64()
+            let t = va + at + 6 + rel
+            if is_32 { t &= 0xFFFF_FFFF }
+            if t - min_va < span_max {
+                out.push(RawXref { to: t, at: va + at, kind: .Cond })
+            }
+        }
+        i += 64
+    }
+    while i < to {
+        let b = data[i]
+        if (b == 0xE8 || b == 0xE9) && i + 5 <= data.len() {
+            let rel = data.load_u32_le(i + 1).to_i32().to_i64().to_u64()
+            let t = va + i + 5 + rel
+            if is_32 { t &= 0xFFFF_FFFF }
+            if t - min_va < span_max {
+                out.push(RawXref { to: t, at: va + i, kind: if b == 0xE8 { .Call } else { .Jump } })
+            }
+        } else if b == 0x0F && i + 6 <= data.len() && data[i + 1] & 0xF0 == 0x80 {
+            let rel = data.load_u32_le(i + 2).to_i32().to_i64().to_u64()
+            let t = va + i + 6 + rel
+            if is_32 { t &= 0xFFFF_FFFF }
+            if t - min_va < span_max {
+                out.push(RawXref { to: t, at: va + i, kind: .Cond })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+@overflow(wrap)
 priv fn Finder.scan(f: Finder, data: [u8], va: u64, from: u64, to: u64) -> Vec<RawXref> {
     let out: Vec<RawXref> = []
     let i = from
-    let rip = f.max > .Cond
-    while i + 32 <= to && i + 33 <= data.len() {
-        let v = std.simd.u8x32.load_slice(data, i)
-        let next = std.simd.u8x32.load_slice(data, i + 1)
-        let hit = ((v & splat(0xFE)) == splat(0xE8)) | ((v == splat(0x0F)) & ((next & splat(0xF0)) == splat(0x80)))
-        if rip { hit |= (v & splat(0xC7)) == splat(0x05) }
-        let m = hit.bitmask()
-        while m != 0 {
-            f.check(data, va, i + m.trailing_zeros().to_u64(), mut out)
-            m &= m - 1
+    let v_fe = splat(0xFE)
+    let v_e8 = splat(0xE8)
+    let v_0f = splat(0x0F)
+    let v_f0 = splat(0xF0)
+    let v_80 = splat(0x80)
+    let safe = std.num.min(to, data.len().saturating_sub(6))
+    if f.max <= .Cond {
+        while i + 64 <= safe {
+            let v0 = std.simd.u8x32.load_slice(data, i)
+            let v1 = std.simd.u8x32.load_slice(data, i + 32)
+            let n0 = std.simd.u8x32.load_slice(data, i + 1)
+            let n1 = std.simd.u8x32.load_slice(data, i + 33)
+            let br0 = (v0 & v_fe) == v_e8
+            let br1 = (v1 & v_fe) == v_e8
+            let jc0 = (v0 == v_0f) & ((n0 & v_f0) == v_80)
+            let jc1 = (v1 == v_0f) & ((n1 & v_f0) == v_80)
+            let bm = br0.bitmask().to_u64() | (br1.bitmask().to_u64() << 32)
+            while bm != 0 {
+                let at = i + bm.trailing_zeros()
+                bm &= bm - 1
+                let rel = data.load_u32_le(at + 1).to_i32().to_i64().to_u64()
+                let t = va + at + 5 + rel
+                if f.is_32 { t &= 0xFFFF_FFFF }
+                if t - f.min_to <= f.span && f.matches(t) {
+                    out.push(RawXref { to: t, at: va + at, kind: if data[at] == 0xE8 { .Call } else { .Jump } })
+                }
+            }
+            let jm = jc0.bitmask().to_u64() | (jc1.bitmask().to_u64() << 32)
+            while jm != 0 {
+                let at = i + jm.trailing_zeros()
+                jm &= jm - 1
+                let rel = data.load_u32_le(at + 2).to_i32().to_i64().to_u64()
+                let t = va + at + 6 + rel
+                if f.is_32 { t &= 0xFFFF_FFFF }
+                if t - f.min_to <= f.span && f.matches(t) {
+                    out.push(RawXref { to: t, at: va + at, kind: .Cond })
+                }
+            }
+            i += 64
         }
-        i += 32
+    } else {
+        let v_c7 = splat(0xC7)
+        let v_05 = splat(0x05)
+        while i + 64 <= safe {
+            let v0 = std.simd.u8x32.load_slice(data, i)
+            let v1 = std.simd.u8x32.load_slice(data, i + 32)
+            let n0 = std.simd.u8x32.load_slice(data, i + 1)
+            let n1 = std.simd.u8x32.load_slice(data, i + 33)
+            let h0 = ((v0 & v_fe) == v_e8) | ((v0 == v_0f) & ((n0 & v_f0) == v_80)) | ((v0 & v_c7) == v_05)
+            let h1 = ((v1 & v_fe) == v_e8) | ((v1 == v_0f) & ((n1 & v_f0) == v_80)) | ((v1 & v_c7) == v_05)
+            let m = h0.bitmask().to_u64() | (h1.bitmask().to_u64() << 32)
+            while m != 0 {
+                f.check(data, va, i + m.trailing_zeros(), mut out)
+                m &= m - 1
+            }
+            i += 64
+        }
     }
     while i < to {
         f.check(data, va, i, mut out)
         i += 1
     }
     out
+}
+
+@inline
+priv fn Finder.matches(f: Finder, to: u64) -> bool {
+    if f.single { return to == f.min_to }
+    (f.low[(to & 0xFFFF) >> 6] >> (to & 63)) & 1 != 0 && has(f.targets, to)
 }
 
 @inline
@@ -141,19 +353,20 @@ priv fn Finder.check(f: Finder, data: [u8], va: u64, at: u64, mut out: Vec<RawXr
 
 /// Records a hit if the rel32 at `disp`, in an instruction that ends `trailing` bytes after it, lands on a target.
 @inline
+@overflow(wrap)
 priv fn Finder.probe(f: Finder, data: [u8], va: u64, at: u64, disp: u64, trailing: u64, kind: XrefKind, mut out: Vec<RawXref>) {
     if disp + 4 > data.len() { return }
     let rel = data.load_u32_le(disp).to_i32().to_i64().to_u64()
-    let to = va.wrapping_add(disp + 4 + trailing).wrapping_add(rel)
+    let to = va + disp + 4 + trailing + rel
     if f.is_32 { to &= 0xFFFF_FFFF }
-    if (f.low[(to & 0xFFFF) >> 6] >> (to & 63)) & 1 != 0 && has(f.targets, to) {
-        out.push(RawXref { to, at: va.wrapping_add(at), kind })
+    if to - f.min_to <= f.span && f.matches(to) {
+        out.push(RawXref { to, at: va + at, kind })
     }
 }
 
 /// Confirms that a real instruction covering `x.at` references `x.to`.
 pub fn RawXref.verify(x: RawXref, bin: binary.Binary, funcs: Functions) -> Option<Xref> {
-    let chunk = funcs.chunk_at(x.at)
+    let chunk = funcs.chunk_at_in(bin, x.at)
     if chunk is .Some(c) && x.at - c.start <= 65_536 { return x.confirm(bin, c.start, chunk) }
 
     // No nearby instruction boundary is known. x86 decoding resynchronizes within a few
@@ -190,6 +403,13 @@ priv fn insn_covering(bin: binary.Binary, start: u64, at: u64) -> Option<x86.Ins
     let last = at - start
     code = code[..std.num.min(code.len(), last + 15)]
     let k: u64 = 0
+    // Fast length-only walk until within one instruction of `at`.
+    let fast_stop = last.saturating_sub(15)
+    while k < fast_stop {
+        let step = x86.step_len(bits, code, k)
+        if step == 0 { return .None }
+        k += step
+    }
     while k < code.len() {
         let i = x86.decode(bits, code, k, start.wrapping_add(k))
         k += i.len

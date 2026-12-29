@@ -248,7 +248,7 @@ pub fn decode(bits: u32, code: [u8], at: u64, ip: u64) -> Insn {
         if !wide { disp &= 0xFFFF_FFFF }
     }
 
-    if !valid || pos > end || breaks_rule(leaf, long, resize, sib, ip_rel, reg | p.reg, rm, p) {
+    if !valid || pos > end || (leaf & RULES != 0 && breaks_rule(leaf, long, resize, sib, ip_rel, reg | p.reg, rm, p)) {
         return refuse(ip, at, pos, end)
     }
     Insn {
@@ -273,7 +273,117 @@ pub fn decode(bits: u32, code: [u8], at: u64, ip: u64) -> Insn {
     }
 }
 
+/// Length of the instruction at `code[at..]`, matching `decode(...).len` without computing operand values.
+@overflow(wrap)
+pub fn step_len(bits: u32, code: [u8], at: u64) -> u64 {
+    let long = bits == 64
+    let room = code.len() - at
+    let end = if room < 15 { code.len() } else { at + 15 }
+
+    let pos = at
+    let op: u64 = 0
+    let rex: u64 = 0
+    let repeat: u64 = 0
+    let short = false
+    let resize = false
+    loop {
+        if pos >= end { return end - at }
+        op = code[pos].to_u64()
+        pos += 1
+        if long && op & 0xF0 == 0x40 {
+            rex = op
+            continue
+        }
+        match op {
+            0x66 => short = true,
+            0x67 => resize = true,
+            0xF0 | 0x64 | 0x65 | 0x26 | 0x2E | 0x36 | 0x3E => {},
+            0xF2 => repeat = 3,
+            0xF3 => repeat = 2,
+            _ => break,
+        }
+        rex = 0
+    }
+
+    let p = Prefix {
+        pos
+        op
+        map: 0
+        pp: if repeat != 0 { repeat } else { bit(short) }
+        context: rex >> 3 & 1 | bit(short) << 1
+        reg: (rex & 4) << 1
+        rm: (rex & 1) << 3
+        index: (rex & 2) << 2
+    }
+    if op == 0x0F {
+        p.op = byte(code, pos)
+        p.map = 1
+        p.pos += 1
+        if p.op == 0x38 || p.op == 0x3A {
+            p.map = if p.op == 0x38 { 2 } else { 3 }
+            p.op = byte(code, pos + 1)
+            p.pos += 1
+        }
+    } else if is_vector(long, op, byte(code, pos)) {
+        p = vector(long, code, p, rex != 0)
+        if p.map >= MAPS { return std.num.min(p.pos, end) - at }
+    }
+
+    let row = (if long { p.map } else { p.map + MAPS }) << 2 | p.pp
+    let item = BLOCKS[ROWS[row << 4 | p.op >> 4].to_u64() << 4 | p.op & 15].to_u64()
+    let shape = item & 3
+    let modrm: u64 = 0xC0
+    pos = p.pos
+    if shape != 0 {
+        modrm = byte(code, pos)
+        pos += 1
+    }
+    let registers = modrm >= 0xC0
+    let reg = modrm >> 3 & 7
+    let pick = match shape {
+        0 => 0,
+        1 => bit(registers),
+        2 => bit(registers) << 3 | reg,
+        _ => if registers { 8 + (modrm & 63) } else { reg },
+    }
+    let leaf = LEAVES[PICKS[(item >> 2) + pick].to_u64()]
+    let mask = MASKS[leaf >> 28 & 255] >> p.context
+    if mask >> 32 & 1 != 0 { return std.num.min(pos, end) - at }
+
+    let wide = long && (!resize || leaf & MPX != 0)
+    if !registers && leaf & NO_MEM == 0 {
+        let mode = modrm >> 6
+        let disp_len = if mode == 2 { 4 } else { mode }
+        if long || !resize {
+            if modrm & 7 == 4 {
+                let b = byte(code, pos)
+                pos += 1
+                if mode == 0 && b & 7 == 5 { disp_len = 4 }
+            } else if modrm & 0xC7 == 5 {
+                disp_len = 4
+            }
+        } else {
+            disp_len = if modrm & 0xC7 == 6 { 2 } else { mode }
+        }
+        pos += disp_len
+    }
+
+    let tail = leaf >> 18 & 15
+    if tail != 0 {
+        let ending = ENDS[tail << 3 | bit(long) << 2 | p.context & 3].to_u64()
+        pos += (ending & 15) + (ending >> 4 & 15)
+        match ending >> 8 {
+            ABSOLUTE => pos += if wide { 8 } else if long || !resize { 4 } else { 2 },
+            x if x > ABSOLUTE => pos += 1,
+            _ => {},
+        }
+    }
+    std.num.min(pos, end) - at
+}
+
+
 /// Whether an opcode starts a VEX, XOP or EVEX prefix, given the byte after it.
+@inline(always)
 priv fn is_vector(long: bool, op: u64, next: u64) -> bool {
     match op {
         0x62 | 0xC4 | 0xC5 => long || next >= 0xC0,
@@ -283,6 +393,7 @@ priv fn is_vector(long: bool, op: u64, next: u64) -> bool {
 }
 
 /// Reads the rest of the VEX, XOP or EVEX prefix that `p` stops in. The map is `MAPS` if there is no such map.
+@cold
 @overflow(wrap)
 priv fn vector(long: bool, code: [u8], p: Prefix, rex: bool) -> Prefix {
     let a = byte(code, p.pos)
@@ -336,6 +447,7 @@ priv fn vector(long: bool, code: [u8], p: Prefix, rex: bool) -> Prefix {
 
 /// Whether the registers and addressing of an instruction break a rule of its leaf. `rm` is the register operand,
 /// or the index register of a memory operand.
+@cold
 priv fn breaks_rule(
     leaf: u64,
     long: bool,
@@ -373,12 +485,15 @@ priv fn refuse(ip: u64, at: u64, pos: u64, end: u64) -> Insn {
     Insn { ip, len: end - at, status: if end - at == 15 { .Invalid } else { .NoMoreBytes } }
 }
 
+@inline(always)
 priv fn bit(set: bool) -> u64 { if set { 1 } else { 0 } }
 
 /// The byte at `at`, 0 past the end. Whoever reads there finds out from the position it ends up at.
+@inline(always)
 priv fn byte(code: [u8], at: u64) -> u64 { if at < code.len() { code[at].to_u64() } else { 0 } }
 
 /// The `size` bytes at `at` in the high end of a word, zeroes standing in for those past the end.
+@inline(always)
 @overflow(wrap)
 priv fn top(code: [u8], at: u64, size: u64) -> u64 {
     if at + 8 <= code.len() { return std.bytes.load_u64_le(code, at) << 64 - (size << 3) }
@@ -387,9 +502,11 @@ priv fn top(code: [u8], at: u64, size: u64) -> u64 {
     word << 64 - (size << 3)
 }
 
+@inline(always)
 @overflow(wrap)
 priv fn unsigned(code: [u8], at: u64, size: u64) -> u64 { top(code, at, size) >> 64 - (size << 3) }
 
+@inline(always)
 @overflow(wrap)
 priv fn signed(code: [u8], at: u64, size: u64) -> u64 {
     let unused: u64 = 64 - (size << 3)

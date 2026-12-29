@@ -30,10 +30,10 @@ priv fn probe(path: str) needs { Win32 } fails { Fail } {
 }
 
 pub fn map_file(path: str) -> std.ReadMap needs { Win32, std.sys.Fs } fails { Fail } {
-    try { probe(path)? } catch { Fail { why } => fail Fail { why: "failed to open '$path': $why" } }
-    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
-        std.sys.IoError { kind, .. } => fail Fail { why: "failed to mmap '$path': ${kind.message()}" }
-    }
+    std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { kind, .. } => {
+        try { probe(path)? } catch { Fail { why } => fail Fail { why: "failed to open '$path': $why" } }
+        fail Fail { why: "failed to mmap '$path': ${kind.message()}" }
+    } }
 }
 
 pub fn has_avx2() -> bool needs { Win32 } { Win32.has_feature(40) != 0 }
@@ -46,20 +46,20 @@ pub fn read_input(path: str) -> str needs { Win32, std.sys.Fs, std.sys.Stdio } f
     if path == "-" {
         while (std.sys.Stdio.read_in(mut bytes) ?? 0) > 0 {}
     } else {
-        try { probe(path)? } catch { Fail { why: e } => { why = e.clone() } }
-        if why.is_empty() {
-            bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => {
-                why = kind.message()
-                []
-            } })
-        }
+        bytes = std.bytes.Bytes.from_vec(std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => {
+            try { probe(path)? } catch { Fail { why: e } => { why = e.clone() } }
+            if why.is_empty() { why = kind.message() }
+            []
+        } })
     }
     let d: [u8] = bytes
     if d.starts_with(b"\xFF\xFE") {
         let units = [d.load_u16_le(i * 2 + 2) for i in 0..(d.len() - 2) / 2]
         return std.sys.utf16_to_utf8(units) catch { _ => fail Fail { why: "failed to read '$path': invalid utf-16: lone surrogate found" } }
     }
-    if why.is_empty() { why = utf8_error(d) }
+    if why.is_empty() {
+        std.bytes.validate_utf8(d) catch { std.Malformed { .. } => { why = utf8_error(d) } }
+    }
     if !why.is_empty() { fail Fail { why: "failed to read '$path': $why" } }
     std.text.from_utf8_lossy(if d.starts_with(b"\xEF\xBB\xBF") { d[3..] } else { d })
 }

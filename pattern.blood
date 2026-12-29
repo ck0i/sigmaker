@@ -37,55 +37,96 @@ pub fn concrete_end(mask: [u8]) -> u64 {
 
 pub fn wildcards(mask: [u8]) -> u64 { std.bytes.count_byte(mask, 0) }
 
+const HEX_DIGITS: [u8; 16] = b"0123456789ABCDEF"
+
+@inline
+@overflow(wrap)
+pub fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    let v = b.to_u64()
+    out.push_byte(HEX_DIGITS[v >> 4])
+    out.push_byte(HEX_DIGITS[v & 15])
+}
+
 /// Leading pattern bytes that `hay` satisfies. Wildcards match any byte that exists, so running
 /// out of `hay` ends the match even inside a run of wildcards.
 @inline
+@overflow(wrap)
 pub fn Pattern.match_len(p: Pattern, hay: [u8]) -> u64 {
     let n = std.num.min(hay.len(), p.bytes.len())
     let i: u64 = 0
+    if n >= 32 {
+        let zero = std.simd.u8x32.splat(0)
+        while i + 32 <= n {
+            let h = std.simd.u8x32.load_slice(hay, i)
+            let b = std.simd.u8x32.load_slice(p.bytes, i)
+            let m = std.simd.u8x32.load_slice(p.mask, i)
+            let diff = ((h ^ b) & m) != zero
+            let bits = diff.bitmask()
+            if bits != 0 { return i + bits.trailing_zeros().to_u64() }
+            i += 32
+        }
+    }
     while i + 8 <= n {
         let diff = (hay.load_u64_le(i) ^ p.bytes.load_u64_le(i)) & p.mask.load_u64_le(i)
-        if diff != 0 { return i + diff.trailing_zeros() / 8 }
+        if diff != 0 { return i + (diff.trailing_zeros() >> 3) }
         i += 8
     }
     while i < n && (hay[i] ^ p.bytes[i]) & p.mask[i] == 0 { i += 1 }
     i
 }
 
+/// Appends `48 8B ?? 05` (or with single `?`) directly to `out`.
+@overflow(wrap)
+pub fn Pattern.push_ida(p: Pattern, mut out: std.bytes.Bytes, short: bool) {
+    let n = p.bytes.len()
+    out.reserve(n * 3)
+    for i in 0..n {
+        if i > 0 { out.push_byte(' ') }
+        if p.mask[i] != 0 {
+            push_hex_byte(mut out, p.bytes[i])
+        } else if short {
+            out.push_byte('?')
+        } else {
+            out.push_bytes(b"??")
+        }
+    }
+}
+
 /// `48 8B ?? 05`, or with single `?` wildcards.
 pub fn Pattern.ida(p: Pattern, short: bool) -> str {
-    let out = std.text.with_capacity(p.bytes.len() * 3)
-    for i in 0..p.bytes.len() {
-        if i > 0 { out.push(" ") }
-        if p.mask[i] != 0 { out.push_hex_u64_upper(p.bytes[i].to_u64(), 2) } else { out.push(if short { "?" } else { "??" }) }
-    }
-    out
+    let out = std.bytes.Bytes.with_capacity(p.bytes.len() * 3)
+    p.push_ida(mut out, short)
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 /// `\x48\x8B\xCC` and `xx?`.
+@overflow(wrap)
 pub fn Pattern.code(p: Pattern, wildcard: u8) -> (str, str) {
-    let bytes = std.text.with_capacity(p.bytes.len() * 4)
-    let mask = std.text.with_capacity(p.bytes.len())
-    for i in 0..p.bytes.len() {
+    let n = p.bytes.len()
+    let bytes = std.bytes.Bytes.with_capacity(n * 4)
+    let mask = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
         let hit = p.mask[i] != 0
-        bytes.push("\\x")
-        bytes.push_hex_u64_upper((if hit { p.bytes[i] } else { wildcard }).to_u64(), 2)
-        mask.push(if hit { "x" } else { "?" })
+        bytes.push_bytes(b"\\x")
+        push_hex_byte(mut bytes, if hit { p.bytes[i] } else { wildcard })
+        mask.push_byte(if hit { 'x' } else { '?' })
     }
-    (bytes, mask)
+    (std.bytes.Bytes.into_str(move bytes) ?? "", std.bytes.Bytes.into_str(move mask) ?? "")
 }
 
 /// `{0x48,0x8B,0xAE}`
+@overflow(wrap)
 pub fn Pattern.array(p: Pattern, wildcard: u8) -> str {
-    let out = std.text.with_capacity(p.bytes.len() * 5 + 2)
-    out.push("{")
-    for i in 0..p.bytes.len() {
-        if i > 0 { out.push(",") }
-        out.push("0x")
-        out.push_hex_u64_upper((if p.mask[i] != 0 { p.bytes[i] } else { wildcard }).to_u64(), 2)
+    let n = p.bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n * 5 + 2)
+    out.push_byte('{')
+    for i in 0..n {
+        if i > 0 { out.push_byte(',') }
+        out.push_bytes(b"0x")
+        push_hex_byte(mut out, if p.mask[i] != 0 { p.bytes[i] } else { wildcard })
     }
-    out.push("}")
-    out
+    out.push_byte('}')
+    std.bytes.Bytes.into_str(move out) ?? ""
 }
 
 /// `const BYTE name[]={0x48,0x8B,0xAE};`

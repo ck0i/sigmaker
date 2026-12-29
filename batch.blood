@@ -42,10 +42,15 @@ enum Step {
     Xref { target: u64, func: Option<Chunk>, note: Option<str>, opts: XrefOptions }
 }
 
-/// Answers jobs in two phases: everything that can be answered directly runs concurrently, then
-/// all xref lookups (`xref` jobs and `func` fallbacks) share one pass over the code.
+/// Answers jobs in two phases: everything that can be answered directly runs concurrently (with
+/// `scan` batches using single-pass MultiScan when no haystack Filter is built), then all xref
+/// lookups share one SIMD pass over executable sections.
 pub fn Session.run(q: Session, jobs: Vec<json.JobRequest>, d: JobDefaults) -> Vec<JobResult> needs { std.tasks.Tasks } {
-    let steps = std.tasks.par_map_dynamic(jobs.view_of(), 1) { job => q.step(job, d) }
+    let steps = if q.engine.filter is .None && jobs.len() >= 2 && all_scans(jobs, d) {
+        q.run_batched_scans(jobs, d)
+    } else {
+        std.tasks.par_map_dynamic(jobs.view_of(), 1) { job => q.step(job, d) }
+    }
     let waiting: Vec<u64> = []
     let targets: Vec<u64> = []
     let widest: XrefKind = .Call
@@ -58,8 +63,122 @@ pub fn Session.run(q: Session, jobs: Vec<json.JobRequest>, d: JobDefaults) -> Ve
     }
     let answers: Vec<Body> = []
     if !waiting.is_empty() {
-        let refs = RawXrefs.find(q.bin, targets, widest)
-        answers = std.tasks.par_map_dynamic(waiting, 1) { i => q.finish(steps[i], refs, jobs[i], d) }
+        if q.xrefs is .Some(xi) && xi.covers(targets, widest) {
+            answers = std.tasks.par_map_dynamic(waiting, 1) { i =>
+                let at = steps[i].lookup()
+                q.finish_with(steps[i], xi.to(at), jobs[i], d)
+            }
+        } else {
+            let refs = RawXrefs.find(q.bin, targets, widest)
+            answers = std.tasks.par_map_dynamic(waiting, 1) { i =>
+                let at = steps[i].lookup()
+                q.finish_with(steps[i], refs.to(at), jobs[i], d)
+            }
+        }
+        answers.reverse()
+    }
+    let out: Vec<JobResult> = Vec.with_capacity(jobs.len())
+    // `Session.run_serve` ensures the persistent branch index is built on first xref use in `serve` mode.
+    for step in move steps {
+        let job = jobs[out.len()]
+        let body = match move step {
+            .Done(body) => body,
+            .Xref { .. } => answers.pop() ?? Body.Failed { input: .None, why: "" },
+        }
+        out.push(JobResult { index: out.len(), id: job.id.clone(), op: job.op ?? d.op, style: job.style ?? d.style, body })
+    }
+    out
+}
+
+priv fn all_scans(jobs: [json.JobRequest], d: JobDefaults) -> bool {
+    for j in jobs {
+        if !((j.op ?? d.op) is .Scan) { return false }
+    }
+    true
+}
+
+priv fn Session.run_batched_scans(q: Session, jobs: Vec<json.JobRequest>, d: JobDefaults) -> Vec<Step> needs { std.tasks.Tasks } {
+    let steps: Vec<Step> = [.Done(.Failed { input: .None, why: "" }) for _ in 0..jobs.len()]
+    let sqs: Vec<ScanQuery> = []
+    let sjobs: Vec<u64> = []
+    let meta: Vec<(bool, bool, i64)> = []
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        let input: Option<str> = .None
+        let parsed: Result<Sig, Fail> = try {
+            let .Some(raw) = job.pattern else { fail Fail { why: "missing 'pattern'" } }
+            input = .Some(raw.clone())
+            if job.mask is .Some(mask) { Sig.parse("code:$raw|$mask")? } else { Sig.parse(raw)? }
+        }
+        match move parsed {
+            .Err(Fail { why }) => { steps[i] = .Done(.Failed { input, why }) },
+            .Ok(sig) => {
+                let count_only = job.count_only ?? d.count_only
+                sqs.push(ScanQuery { sig, limit: job.limit ?? d.limit, collect: !count_only })
+                sjobs.push(i)
+                meta.push((count_only, job.resolve_xref ?? d.resolve_xref, job.offset ?? d.offset))
+            },
+        }
+    }
+    if sqs.is_empty() { return steps }
+    let founds = q.engine.batch_scan(sqs)
+    let k: u64 = 0
+    for found in move founds {
+        let i = sjobs[k]
+        let (count_only, resolve, offset) = meta[k]
+        let sig = sqs[k].sig.clone()
+        k += 1
+        let matches: Vec<ScanMatch> = []
+        for h in found.hits {
+            let r = q.engine.regions[h.index]
+            let va = r.va.wrapping_add(h.offset)
+            let at = va.wrapping_add(offset.to_u64())
+            matches.push(ScanMatch {
+                va, file_offset: r.file_offset + h.offset, section: r.section,
+                adjusted: if offset != 0 { .Some(at) } else { .None },
+                func: q.funcs.at_in(q.bin, at).map { move f => f.start },
+                resolved: if resolve { insn_target(q.bin, at) } else { .None },
+            })
+        }
+        steps[i] = .Done(.Scan(Scanned { sig, count: found.count, truncated: found.truncated, matches: if count_only { .None } else { .Some(matches) } }))
+    }
+    steps
+}
+
+/// Like `Session.run`, building the persistent branch index lazily on the first xref lookup in `serve` mode.
+pub fn Session.run_serve(mut q: Session, jobs: Vec<json.JobRequest>, d: JobDefaults) -> Vec<JobResult> needs { std.tasks.Tasks } {
+    let steps = if q.engine.filter is .None && jobs.len() >= 2 && all_scans(jobs, d) {
+        q.run_batched_scans(jobs, d)
+    } else {
+        std.tasks.par_map_dynamic(jobs.view_of(), 1) { job => q.step(job, d) }
+    }
+    let waiting: Vec<u64> = []
+    let targets: Vec<u64> = []
+    let widest: XrefKind = .Call
+    for i in 0..steps.len() {
+        if steps[i] is .Xref { opts, .. } {
+            waiting.push(i)
+            targets.push(steps[i].lookup())
+            widest = std.num.max(widest, opts.max_kind)
+        }
+    }
+    let answers: Vec<Body> = []
+    if !waiting.is_empty() {
+        if q.xrefs is .None && widest <= .Cond {
+            q.xrefs = .Some(XrefIndex.build(q.bin))
+        }
+        if q.xrefs is .Some(xi) && xi.covers(targets, widest) {
+            answers = std.tasks.par_map_dynamic(waiting, 1) { i =>
+                let at = steps[i].lookup()
+                q.finish_with(steps[i], xi.to(at), jobs[i], d)
+            }
+        } else {
+            let refs = RawXrefs.find(q.bin, targets, widest)
+            answers = std.tasks.par_map_dynamic(waiting, 1) { i =>
+                let at = steps[i].lookup()
+                q.finish_with(steps[i], refs.to(at), jobs[i], d)
+            }
+        }
         answers.reverse()
     }
     let out: Vec<JobResult> = Vec.with_capacity(jobs.len())
@@ -74,6 +193,7 @@ pub fn Session.run(q: Session, jobs: Vec<json.JobRequest>, d: JobDefaults) -> Ve
     out
 }
 
+
 /// The address whose references can lead to the target.
 priv fn Step.lookup(s: Step) -> u64 {
     match s {
@@ -83,10 +203,10 @@ priv fn Step.lookup(s: Step) -> u64 {
     }
 }
 
-priv fn Session.finish(q: Session, step: Step, refs: RawXrefs, job: json.JobRequest, d: JobDefaults) -> Body needs { std.tasks.Tasks } {
+priv fn Session.finish_with(q: Session, step: Step, cand: [RawXref], job: json.JobRequest, d: JobDefaults) -> Body needs { std.tasks.Tasks } {
     let .Xref { target, func, note, opts } = step else { return .Failed { input: .None, why: "" } }
     let at = step.lookup()
-    let g = q.xref(at, refs.to(at), opts) catch { Fail { why } => return .Failed { input: .Some("0x${hex(at)}"), why: why.clone() } }
+    let g = q.xref(at, cand, opts) catch { Fail { why } => return .Failed { input: .Some("0x${hex(at)}"), why: why.clone() } }
     g.target = target
     g.func = func
     if note is .Some(_) {
@@ -100,7 +220,10 @@ priv fn Session.finish(q: Session, step: Step, refs: RawXrefs, job: json.JobRequ
 priv fn Session.step(q: Session, job: json.JobRequest, d: JobDefaults) -> Step needs { std.tasks.Tasks } {
     // What an error message refers to.
     let input: Option<str> = .None
-    try { q.answer(job, d, mut input)? } catch { Fail { why } => .Done(.Failed { input, why: why.clone() }) }
+    try { q.answer(job, d, mut input)? } catch { Fail { why } => {
+        if input is .None && job.target_va is .Some(v) { input = .Some("va:0x${hex(v)}") }
+        .Done(.Failed { input, why: why.clone() })
+    } }
 }
 
 priv fn Session.answer(q: Session, job: json.JobRequest, d: JobDefaults, mut input: Option<str>) -> Step
@@ -123,13 +246,22 @@ priv fn Session.answer(q: Session, job: json.JobRequest, d: JobDefaults, mut inp
         })?))
     }
 
-    let .Some(raw) = job.target else { fail Fail { why: "missing 'target'" } }
-    input = .Some(raw.clone())
+    let (va_fast, raw): (Option<u64>, str) = if job.target_va is .Some(v) && job.size is .None {
+        (.Some(v), "")
+    } else {
+        let .Some(r) = job.target else { fail Fail { why: "missing 'target'" } }
+        input = .Some(r.clone())
+        (.None, r.clone())
+    }
     match op {
         .Func => {
-            // With an explicit size, a colon can only belong to the address.
-            let (text, size) = if job.size is .Some(_) { (raw.clone(), job.size) } else { split_size(raw) }
-            let va = q.bin.resolve(text, d.addr_mode)?
+            let (va, size): (u64, Option<u64>) = if va_fast is .Some(v) {
+                (v, .None)
+            } else {
+                // With an explicit size, a colon can only belong to the address.
+                let (text, sz) = if job.size is .Some(_) { (raw.clone(), job.size) } else { split_size(raw) }
+                (q.bin.resolve(text, d.addr_mode)?, sz)
+            }
             let func = FuncOptions {
                 criteria: job.criteria ?? d.criteria,
                 max_entry_bytes: job.max_entry_bytes ?? d.max_entry_bytes,
@@ -145,12 +277,12 @@ priv fn Session.answer(q: Session, job: json.JobRequest, d: JobDefaults, mut inp
                 },
             }
         },
-        .Addr => .Done(.Sig(q.address(q.bin.resolve(raw, d.addr_mode)?, min_bytes, job.max_bytes ?? d.max_bytes, mask_mode)?)),
+        .Addr => .Done(.Sig(q.address(va_fast ?? q.bin.resolve(raw, d.addr_mode)?, min_bytes, job.max_bytes ?? d.max_bytes, mask_mode)?)),
         _ => {
-            let va = q.bin.resolve(raw, d.addr_mode)?
+            let va = va_fast ?? q.bin.resolve(raw, d.addr_mode)?
             // Nothing calls or jumps to data, so for data every RIP-relative operand counts.
             let is_code = if q.bin.section_at(va) is .Some(i) { q.bin.sections[i].executable } else { false }
-            .Xref { target: va, func: q.funcs.at(va), note: .None, opts: XrefOptions { max_kind: if is_code { opts.max_kind } else { .Mem }, ..opts } }
+            .Xref { target: va, func: q.funcs.at_in(q.bin, va), note: .None, opts: XrefOptions { max_kind: if is_code { opts.max_kind } else { .Mem }, ..opts } }
         },
     }
 }
@@ -175,7 +307,7 @@ priv fn Session.scan(q: Session, job: json.JobRequest, d: JobDefaults, mut input
             file_offset: r.file_offset + h.offset,
             section: r.section,
             adjusted: if offset != 0 { .Some(at) } else { .None },
-            func: q.funcs.at(at).map { move f => f.start },
+            func: q.funcs.at_in(q.bin, at).map { move f => f.start },
             resolved: if resolve { insn_target(q.bin, at) } else { .None },
         })
     }
@@ -286,7 +418,7 @@ pub fn export_jobs(bin: binary.Binary) -> Vec<json.JobRequest> {
     let seen: Set<u64> = Set.new()
     for s in bin.symbols {
         if s.is_export && s.executable && seen.insert(s.va) {
-            jobs.push(json.JobRequest { id: .Some(.Text(s.name.clone())), target: .Some("va:0x${hex(s.va)}") })
+            jobs.push(json.JobRequest { id: .Some(.Text(s.name.clone())), target_va: .Some(s.va) })
         }
     }
     jobs

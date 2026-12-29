@@ -49,12 +49,16 @@ priv fn pe(path: str, data: [u8], format: Format, opts: sigmaker.LoadOptions) ->
 
     let entry = u32_at(r, nt + 40)
     let size = u32_at(r, nt + 80)
+    let (pdata_off, pdata_len) = if arch == .X64 { directory_span(dirs, sections, 3) } else { (0u64, 0u64) }
+    let (pdata_count, pdata_direct, pdata_vec) = parse_pdata(data[pdata_off..pdata_off + pdata_len])
+    let (reloc_off, reloc_len) = directory_span(dirs, sections, 5)
+    let (reloc_blocks, reloc_min_rva, reloc_max_rva) = parse_reloc_blocks(data[reloc_off..reloc_off + reloc_len])
     Binary {
         path: path.clone(), data, format, image_base: base, size_of_image: size, min_va: base,
         max_va: std.num.max(end_of(sections), base.saturating_add(size)),
         entry_va: if entry == 0 { .None } else { .Some(base.wrapping_add(entry)) },
-        pdata: if arch == .X64 { pdata(directory(dirs, sections, 3)) } else { [] },
-        relocs: base_relocs(directory(dirs, sections, 5)), arch, sections, symbols,
+        reloc_off, reloc_len, reloc_blocks, reloc_min_rva, reloc_max_rva,
+        pdata_off, pdata_count, pdata_direct, pdata_vec, arch, sections, symbols,
     }
 }
 
@@ -66,12 +70,24 @@ priv struct Directories {
     count: u64
 }
 
-/// The contents of directory `i`, empty when the image has none.
-priv fn directory(d: Directories, sections: [Section], i: u64) -> [u8] {
-    let data = d.r.data
-    if i >= d.count { return data[..0] }
+/// File offset and length of directory `i`, `(0, 0)` when the image has none.
+priv fn directory_span(d: Directories, sections: [Section], i: u64) -> (u64, u64) {
+    if i >= d.count { return (0, 0) }
     let rva = u32_at(d.r, d.at + i * 8)
-    if rva == 0 { data[..0] } else { rva_bytes(data, sections, rva, u32_at(d.r, d.at + i * 8 + 4)) }
+    if rva == 0 { return (0, 0) }
+    let size = u32_at(d.r, d.at + i * 8 + 4)
+    let k = std.slice.partition_point(sections, { s => s.rva <= rva })
+    if k == 0 { return (0, 0) }
+    let s: view Section = sections[k - 1]
+    let off = rva - s.rva
+    if off >= s.file_len { return (0, 0) }
+    (s.file_offset + off, std.num.min(s.file_len - off, size))
+}
+
+/// The contents of directory `i`, empty when the image has none.
+priv fn directory(d: Directories, sections: [Section], i: u64) -> [u8] from { d } {
+    let (off, len) = directory_span(d, sections, i)
+    d.r.data[off..off + len]
 }
 
 priv fn pe_section(r: Reader, at: u64, base: u64, mapped: bool) -> Section {
@@ -97,7 +113,7 @@ priv fn pe_section(r: Reader, at: u64, base: u64, mapped: bool) -> Section {
 }
 
 /// Up to `size` file bytes at `rva`, cut off where the section's contents end. `sections` are sorted by RVA.
-priv fn rva_bytes(data: [u8], sections: [Section], rva: u64, size: u64) -> [u8] {
+priv fn rva_bytes(data: [u8], sections: [Section], rva: u64, size: u64) -> [u8] from { data } {
     let i = std.slice.partition_point(sections, { s => s.rva <= rva })
     if i == 0 { return data[..0] }
     let s: view Section = sections[i - 1]
@@ -107,50 +123,71 @@ priv fn rva_bytes(data: [u8], sections: [Section], rva: u64, size: u64) -> [u8] 
     data[from..from + std.num.min(s.file_len - off, size)]
 }
 
-priv fn pdata(d: [u8]) -> Vec<Pdata> {
-    let out: Vec<Pdata> = Vec.with_capacity(d.len() / 12)
-    for i in 0..d.len() / 12 {
+@overflow(wrap)
+priv fn parse_pdata(d: [u8]) -> (u64, bool, Vec<Pdata>) {
+    let n = d.len() / 12
+    // Trim trailing zero-padded records.
+    while n > 0 && std.bytes.load_u32_le(d, (n - 1) * 12) == 0 && std.bytes.load_u32_le(d, (n - 1) * 12 + 4) == 0 {
+        n -= 1
+    }
+    let direct = true
+    let prev_end: u32 = 0
+    for i in 0..n {
+        let at = i * 12
+        let b = std.bytes.load_u32_le(d, at)
+        let e = std.bytes.load_u32_le(d, at + 4)
+        if b == 0 || e <= b || b < prev_end {
+            direct = false
+            break
+        }
+        prev_end = e
+    }
+    if direct { return (n, true, []) }
+    let out: Vec<Pdata> = Vec.with_capacity(n)
+    for i in 0..n {
+        let at = i * 12
         let p = Pdata {
-            begin_rva: std.bytes.load_u32_le(d, i * 12), end_rva: std.bytes.load_u32_le(d, i * 12 + 4),
-            unwind_rva: std.bytes.load_u32_le(d, i * 12 + 8),
+            begin_rva: std.bytes.load_u32_le(d, at), end_rva: std.bytes.load_u32_le(d, at + 4),
+            unwind_rva: std.bytes.load_u32_le(d, at + 8),
         }
         if p.begin_rva != 0 && p.end_rva > p.begin_rva { out.push(p) }
     }
-    out
+    (out.len(), false, out)
 }
 
-priv fn base_relocs(d: [u8]) -> Vec<Reloc> {
-    let out: Vec<Reloc> = []
+@overflow(wrap)
+priv fn parse_reloc_blocks(d: [u8]) -> (Vec<RelocBlock>, u64, u64) {
+    let out: Vec<RelocBlock> = []
     let block: u64 = 0
+    let min_page: u64 = std.u64.MAX
+    let max_page: u64 = 0
+    let sorted = true
+    let prev_page: u32 = 0
     while block + 8 <= d.len() {
-        let page = std.bytes.load_u32_le(d, block).to_u64()
+        let page = std.bytes.load_u32_le(d, block)
         let size = std.bytes.load_u32_le(d, block + 4).to_u64()
         if size < 8 || size > d.len() - block { break }
-        let at = block + 8
+        let from = (block + 8).to_u32()
+        let to = (block + size).to_u32()
         block += size
-        while at + 2 <= block {
-            let entry = std.bytes.load_u16_le(d, at).to_u64()
-            let kind = entry >> 12
-            // HIGHADJ carries its low half in the next entry.
-            at += if kind == 4 { 4 } else { 2 }
-            let len: u64 = match kind {
-                1 | 2 | 4 => 2,
-                3 => 4,
-                10 => 8,
-                _ => 0,
-            }
-            if len != 0 { out.push(Reloc { rva: page + (entry & 0xFFF), len }) }
+        if from < to {
+            if !out.is_empty() && page < prev_page { sorted = false }
+            prev_page = page
+            let p64 = page.to_u64()
+            if p64 < min_page { min_page = p64 }
+            if p64 > max_page { max_page = p64 }
+            out.push(RelocBlock { page, from, to })
         }
     }
-    out.sort_unstable()
-    out.dedup()
-    out
+    if !sorted { out.sort_by { a, b => a.page.cmp(b.page) } }
+    (out, min_page, if out.is_empty() { 0 } else { max_page + 0x1008 })
 }
 
 /// A named export, chained to the next name of the same function.
 @derive(Copy)
 priv struct Alias {
-    rva: u32
+    name_off: u64
+    name_len: u32
     /// Position in the name table plus one, or 0.
     next: u32
 }
@@ -169,16 +206,22 @@ priv fn exports(d: Directories, sections: [Section], base: u64, mut out: Vec<Sym
 
     // Name ordinals have 16 bits, so later functions never have a name.
     let first: Vec<u32> = Vec.filled(std.num.min(funcs.len() / 4, 0x1_0000), 0)
-    let aliases: Vec<Alias> = Vec.filled(name_count, Alias { rva: 0, next: 0 })
+    let aliases: Vec<Alias> = Vec.filled(name_count, Alias { name_off: 0, name_len: 0, next: 0 })
+    // Most export names sit in the same section as the export directory; cache it.
+    let cache_sec = std.slice.partition_point(sections, { s => s.rva <= dir_rva }).saturating_sub(1)
     for back in 0..name_count {
         let i = name_count - 1 - back
         let f = std.bytes.load_u16_le(ordinals, i * 2).to_u64()
-        let rva = std.bytes.load_u32_le(names, i * 4)
-        if f < first.len() && !export_name(data, sections, rva).is_empty() {
-            aliases[i] = Alias { rva, next: first[f] }
-            first[f] = (i + 1).to_u32()
+        let rva = std.bytes.load_u32_le(names, i * 4).to_u64()
+        if f < first.len() {
+            let (off, len) = export_name_span(data, sections, mut cache_sec, rva)
+            if len > 0 {
+                aliases[i] = Alias { name_off: off, name_len: len.to_u32(), next: first[f] }
+                first[f] = (i + 1).to_u32()
+            }
         }
     }
+    out.reserve(funcs.len() / 4)
     for f in 0..funcs.len() / 4 {
         let rva = std.bytes.load_u32_le(funcs, f * 4).to_u64()
         if rva == 0 || rva >= dir_rva && rva - dir_rva < dir.len() { continue }
@@ -187,16 +230,28 @@ priv fn exports(d: Directories, sections: [Section], base: u64, mut out: Vec<Sym
         if next == 0 { out.push(export("ordinal_${u32_at(h, 16).wrapping_add(f).to_u32()}", va)) }
         while next != 0 {
             let alias = aliases[next.to_u64() - 1]
-            out.push(export(std.text.from_utf8_lossy(export_name(data, sections, alias.rva)), va))
+            let slice = data[alias.name_off..alias.name_off + alias.name_len.to_u64()]
+            out.push(export(std.text.from_utf8_lossy(slice), va))
             next = alias.next
         }
     }
 }
 
-priv fn export_name(data: [u8], sections: [Section], rva: u32) -> [u8] {
-    // Decorated C++ names get long, so the bound is generous.
-    let text = rva_bytes(data, sections, rva.to_u64(), 4096)
-    text[..text.find_byte(0, text.len(), 0)]
+priv fn export_name_span(data: [u8], sections: [Section], mut cache: u64, rva: u64) -> (u64, u64) {
+    let idx = cache
+    if idx >= sections.len() || rva < sections[idx].rva || rva - sections[idx].rva >= sections[idx].file_len {
+        let i = std.slice.partition_point(sections, { s => s.rva <= rva })
+        if i == 0 { return (0, 0) }
+        idx = i - 1
+        cache = idx
+    }
+    let s: view Section = sections[idx]
+    let off = rva - s.rva
+    if off >= s.file_len { return (0, 0) }
+    let from = s.file_offset + off
+    let max_end = from + std.num.min(s.file_len - off, 4096)
+    let to = data.find_byte(from, max_end, 0)
+    (from, to - from)
 }
 
 priv fn export(move name: str, va: u64) -> Symbol {

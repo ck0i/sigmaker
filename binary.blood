@@ -43,6 +43,14 @@ pub struct Reloc {
     pub len: u64
 }
 
+/// One 4 KiB page block inside a PE base relocation directory.
+@derive(Copy)
+pub struct RelocBlock {
+    pub page: u32
+    pub from: u32
+    pub to: u32
+}
+
 pub struct Binary {
     pub path: str
     /// The whole file, borrowed from the caller.
@@ -56,10 +64,18 @@ pub struct Binary {
     pub entry_va: Option<u64>
     /// Sorted by address.
     pub sections: Vec<Section>
-    /// Sorted by address, without duplicates.
-    pub relocs: Vec<Reloc> = []
+    /// File offset/length of PE `.reloc` bytes and its page-block index, sorted by page RVA.
+    pub reloc_off: u64 = 0
+    pub reloc_len: u64 = 0
+    pub reloc_blocks: Vec<RelocBlock> = []
+    pub reloc_min_rva: u64 = std.u64.MAX
+    pub reloc_max_rva: u64 = 0
     pub symbols: Vec<Symbol> = []
-    pub pdata: Vec<Pdata> = []
+    /// Zero-copy `.pdata` file offset when clean and non-overlapping, else filtered entries in `pdata_vec`.
+    pub pdata_off: u64 = 0
+    pub pdata_count: u64 = 0
+    pub pdata_direct: bool = false
+    pub pdata_vec: Vec<Pdata> = []
     /// Hash tables with open addressing. A slot holds a position in `symbols` plus one, or 0.
     priv by_va: Vec<u32> = []
     priv by_name: Vec<u32> = []
@@ -168,9 +184,25 @@ priv fn end_of(sections: [Section]) -> u64 {
 
 /// Puts the tables in order and marks which symbols are code.
 priv fn finish(move b: Binary) -> Binary {
-    b.sections.sort_by({ x, y => x.va.cmp(y.va) })
+    let ordered = for i in 1..b.sections.len() {
+        if b.sections[i - 1].va > b.sections[i].va { break false }
+    } else { true }
+    if !ordered { b.sections.sort_by({ x, y => x.va.cmp(y.va) }) }
+    if b.symbols.is_empty() { return b }
+    let last_sec: u64 = 0
     for s in mut b.symbols {
-        if find_section(b.sections, s.va) is .Some(i) { s.executable = b.sections[i].executable }
+        let va = s.va
+        if last_sec < b.sections.len() {
+            let c: view Section = b.sections[last_sec]
+            if va >= c.va && va < c.va.saturating_add(std.num.max(c.vsize, c.file_len)) {
+                s.executable = c.executable
+                continue
+            }
+        }
+        if find_section(b.sections, va) is .Some(i) {
+            last_sec = i
+            s.executable = b.sections[i].executable
+        }
     }
     b.by_va = Vec.filled(slots(b.symbols.len()), 0)
     for i in 0..b.symbols.len() {
@@ -254,16 +286,7 @@ pub fn Binary.bytes_at(b: Binary, va: u64) -> [u8] {
     bytes[std.num.min(va - b.sections[i].va, bytes.len())..]
 }
 
-/// Exactly `len` bytes, or none when the section ends earlier.
-pub fn Binary.read_rva(b: Binary, rva: u64, len: u64) -> [u8] {
-    let bytes = b.bytes_at(b.image_base.checked_add(rva) ?? return b.data[..0])
-    if len <= bytes.len() { bytes[..len] } else { bytes[..0] }
-}
 
-pub fn Binary.file_offset(b: Binary, va: u64) -> Option<u64> {
-    let s: view Section = b.sections[find_section(b.sections, va)?]
-    if va - s.va < s.file_len { .Some(s.file_offset + (va - s.va)) } else { .None }
-}
 
 pub fn Binary.rva(b: Binary, va: u64) -> u64 { va.wrapping_sub(b.image_base) }
 
@@ -274,17 +297,113 @@ pub fn Binary.in_image_non_trivial(b: Binary, va: u64) -> bool {
     in_image(b, va) && (va >= 0x1_0000 || b.min_va >= 0x1_0000)
 }
 
+@inline
+pub fn Binary.pdata_len(b: Binary) -> u64 {
+    if b.pdata_direct { b.pdata_count } else { b.pdata_vec.len() }
+}
+
+@inline
+pub fn Binary.pdata_bytes(b: Binary) -> [u8] { b.data[b.pdata_off..b.pdata_off + b.pdata_count * 12] }
+
+@inline
+@overflow(wrap)
+pub fn Binary.pdata_at(b: Binary, i: u64) -> Pdata {
+    if b.pdata_direct {
+        let at = b.pdata_off + i * 12
+        Pdata {
+            begin_rva: std.bytes.load_u32_le(b.data, at),
+            end_rva: std.bytes.load_u32_le(b.data, at + 4),
+            unwind_rva: std.bytes.load_u32_le(b.data, at + 8),
+        }
+    } else {
+        b.pdata_vec[i]
+    }
+}
+
+/// Number of unique relocations in the image. Fast linear pass when blocks are already sorted.
+@overflow(wrap)
+pub fn Binary.reloc_count(b: Binary) -> u64 {
+    if b.reloc_blocks.is_empty() { return 0 }
+    let d = b.data[b.reloc_off..b.reloc_off + b.reloc_len]
+    let count: u64 = 0
+    let prev_rva: u64 = 0
+    let prev_len: u64 = 0
+    let has_prev = false
+    let clean = true
+    for blk in b.reloc_blocks {
+        let page = blk.page.to_u64()
+        let at = blk.from.to_u64()
+        let stop = blk.to.to_u64()
+        while at + 2 <= stop {
+            let entry = std.bytes.load_u16_le(d, at).to_u64()
+            let kind = entry >> 12
+            at += if kind == 4 { 4 } else { 2 }
+            let rlen: u64 = match kind { 1 | 2 | 4 => 2, 3 => 4, 10 => 8, _ => 0 }
+            if rlen != 0 {
+                let rrva = page + (entry & 0xFFF)
+                if has_prev && (rrva < prev_rva || (rrva == prev_rva && rlen <= prev_len)) {
+                    clean = false
+                    break
+                }
+                prev_rva = rrva
+                prev_len = rlen
+                has_prev = true
+                count += 1
+            }
+        }
+        if !clean { break }
+    }
+    if clean { return count }
+    let all: Vec<Reloc> = Vec.with_capacity(d.len() / 2)
+    for blk in b.reloc_blocks {
+        let page = blk.page.to_u64()
+        let at = blk.from.to_u64()
+        let stop = blk.to.to_u64()
+        while at + 2 <= stop {
+            let entry = std.bytes.load_u16_le(d, at).to_u64()
+            let kind = entry >> 12
+            at += if kind == 4 { 4 } else { 2 }
+            let rlen: u64 = match kind { 1 | 2 | 4 => 2, 3 => 4, 10 => 8, _ => 0 }
+            if rlen != 0 { all.push(Reloc { rva: page + (entry & 0xFFF), len: rlen }) }
+        }
+    }
+    all.sort_unstable()
+    all.dedup()
+    all.len()
+}
+
 /// Bit `i` is set when a relocation covers byte `va + i`, for the first 16 of `len` bytes.
+@overflow(wrap)
 pub fn Binary.reloc_mask(b: Binary, va: u64, len: u64) -> u16 {
-    if b.relocs.is_empty() || va < b.image_base { return 0 }
+    if b.reloc_blocks.is_empty() || va < b.image_base { return 0 }
     let rva = va - b.image_base
     let end = rva.saturating_add(std.num.min(len, 16))
-    // A relocation that starts before `rva` can still reach into the range.
-    let i = std.slice.partition_point(b.relocs, { r => r.rva < rva }).saturating_sub(1)
+    if end <= b.reloc_min_rva || rva >= b.reloc_max_rva { return 0 }
+    let first_page = (rva.saturating_sub(7) & ~0xFFF).to_u32()
+    let last_page = (end.saturating_sub(1) & ~0xFFF).to_u32()
+    let i = std.slice.partition_point(b.reloc_blocks, { blk => blk.page < first_page })
     let mask: u16 = 0
-    while i < b.relocs.len() && b.relocs[i].rva < end {
-        let r = b.relocs[i]
-        for at in std.num.max(r.rva, rva)..std.num.min(r.rva + r.len, end) { mask |= 1 << (at - rva).to_u16() }
+    let d = b.data[b.reloc_off..b.reloc_off + b.reloc_len]
+    while i < b.reloc_blocks.len() && b.reloc_blocks[i].page <= last_page {
+        let blk = b.reloc_blocks[i]
+        let page = blk.page.to_u64()
+        let at = blk.from.to_u64()
+        let stop = blk.to.to_u64()
+        while at + 2 <= stop {
+            let entry = std.bytes.load_u16_le(d, at).to_u64()
+            let kind = entry >> 12
+            at += if kind == 4 { 4 } else { 2 }
+            let rlen: u64 = match kind { 1 | 2 | 4 => 2, 3 => 4, 10 => 8, _ => 0 }
+            if rlen != 0 {
+                let rrva = page + (entry & 0xFFF)
+                let rend = rrva + rlen
+                if rrva < end && rend > rva {
+                    let lo = std.num.max(rrva, rva) - rva
+                    let hi = std.num.min(rend, end) - rva
+                    mask |= (((1u32 << (hi - lo).to_u32()) - 1) << lo.to_u32()).to_u16()
+                }
+            }
+        }
         i += 1
     }
     mask
@@ -292,6 +411,7 @@ pub fn Binary.reloc_mask(b: Binary, va: u64, len: u64) -> u16 {
 
 /// The symbol that starts at `va`, an export if there is one.
 pub fn Binary.symbol_at(b: Binary, va: u64) -> Option<view Symbol> {
+    if b.by_va.is_empty() { return .None }
     let slot = b.by_va[probe(b.by_va, mix(va), { j => b.symbols[j].va == va })]
     if slot == 0 { .None } else { .Some(b.symbols[slot.to_u64() - 1]) }
 }
@@ -334,14 +454,12 @@ pub fn Binary.scan_sections(b: Binary, scope: str) -> Vec<u64> fails { sigmaker.
 /// Splits `rva:0x1000` into its address space and the rest. Text before a colon that names no space gives `.None`.
 pub fn split_addr_prefix(s: str) -> Option<Prefixed> {
     let colon = s.find(":") catch { NotFound => return .None }
-    let tag = std.text.ascii_lower_str(sigmaker.trim(s[..colon]).to_owned())
-    let space: Space = match tag {
-        "sym" => .Symbol,
-        "va" => .Va,
-        "rva" => .Rva,
-        "off" | "file" | "fo" => .Offset,
-        _ => return .None,
-    }
+    let tag = sigmaker.trim(s[..colon])
+    let space: Space = if tag.eq_ignore_ascii_case("va") { .Va }
+        else if tag.eq_ignore_ascii_case("rva") { .Rva }
+        else if tag.eq_ignore_ascii_case("sym") { .Symbol }
+        else if tag.eq_ignore_ascii_case("off") || tag.eq_ignore_ascii_case("file") || tag.eq_ignore_ascii_case("fo") { .Offset }
+        else { return .None }
     .Some(Prefixed { space, rest: s[colon + 1..] })
 }
 

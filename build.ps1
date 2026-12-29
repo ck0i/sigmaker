@@ -7,7 +7,7 @@ if (-not $env:BLOOD_CPU) { $env:BLOOD_CPU = 'generic' }
 $exe = Join-Path $env:TEMP 'sigmaker-build.exe'
 Push-Location $PSScriptRoot
 try {
-    blood build sigmaker.main -o $exe
+    blood build sigmaker.main --opt 3 --lto thin -o $exe
     if ($LASTEXITCODE) { exit $LASTEXITCODE }
     Move-Item -Force $exe (Join-Path $PSScriptRoot 'sigmaker.exe')
 } finally {

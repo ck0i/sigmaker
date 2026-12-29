@@ -96,7 +96,7 @@ test "a relocation mask covers relocations that start before the range" {
     // Out of order, with a duplicate and padding.
     for (i, entry) in [(0u64, 0x3110u16), (1, 0xA100), (2, 0x3110), (3, 0)] { d.put_u16_le(0x208 + i * 2, entry) }
     let b = load("t.dll", d, sigmaker.LoadOptions {})?
-    assert b.relocs.len() == 2
+    assert b.reloc_count() == 2
     assert b.reloc_mask(0x1_4000_1100, 5) == 0b1_1111
     assert b.reloc_mask(0x1_4000_1106, 16) == 0b11_1100_0000_0011
     assert b.reloc_mask(0x1_4000_1106, 64) == 0b11_1100_0000_0011

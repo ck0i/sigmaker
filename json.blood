@@ -14,6 +14,8 @@ pub struct JobRequest {
     pub id: Option<JobId> = .None
     pub op: Option<sigmaker.Op> = .None
     pub target: Option<str> = .None
+    /// Pre-resolved virtual address for internally generated jobs (e.g. `--all-exports`).
+    pub target_va: Option<u64> = .None
     pub start: Option<str> = .None
     pub end: Option<str> = .None
     pub size: Option<u64> = .None
@@ -293,11 +295,12 @@ priv fn mismatch(v: Value, expected: str) -> Loose {
 priv fn float_text(x: f64) -> str {
     let s = ""
     std.text.push_f64_shortest(mut s, x)
+    if !s.contains("e") { return s }
     if s.ends_with("e-5") {
         let digits = s.replace("e-5", "").replace("-", "").replace(".", "")
         return "${if x < 0.0 { "-" } else { "" }}0.0000$digits"
     }
-    if s.contains("e") && !s.contains("e-") { s.replace("e", "e+") } else { s }
+    if !s.contains("e-") { s.replace("e", "e+") } else { s }
 }
 
 /// `s` as Rust's `{:?}` shows it.
@@ -852,6 +855,8 @@ pub struct Writer {
 
 pub fn Writer.new(pretty: bool) -> Writer { Writer { out: std.bytes.Bytes.new(), pretty } }
 
+pub fn Writer.with_capacity(pretty: bool, cap: u64) -> Writer { Writer { out: std.bytes.Bytes.with_capacity(cap), pretty } }
+
 pub fn Writer.begin_object(mut w: Writer) { w.open('{') }
 
 pub fn Writer.end_object(mut w: Writer) { w.close('}') }
@@ -866,15 +871,59 @@ pub fn Writer.key(mut w: Writer, name: str) {
     w.after_key = true
 }
 
+/// Writes a known-safe ASCII object key without scanning for JSON escapes.
+@inline
+pub fn Writer.raw_key(mut w: Writer, name: str) {
+    w.separate()
+    w.out.push_byte('"')
+    w.out.push_str(name)
+    w.out.push_str(if w.pretty { "\": " } else { "\":" })
+    w.after_key = true
+}
+
+/// Writes a known-safe ASCII string value without scanning for JSON escapes.
+@inline
+pub fn Writer.raw_text(mut w: Writer, s: str) {
+    w.separate()
+    w.out.push_byte('"')
+    w.out.push_str(s)
+    w.out.push_byte('"')
+}
+
+/// Writes an IDA signature string directly into the JSON buffer without allocating a temporary `str`.
+pub fn Writer.ida(mut w: Writer, p: sigmaker.Pattern, short: bool) -> (u64, u64) {
+    w.separate()
+    w.out.push_byte('"')
+    let from = w.out.len()
+    p.push_ida(mut w.out, short)
+    let to = w.out.len()
+    w.out.push_byte('"')
+    (from, to)
+}
+
+/// Copies a previously formatted safe byte range `[from..to)` inside `w.out` as a JSON string value.
+pub fn Writer.copy_quoted(mut w: Writer, from: u64, to: u64) {
+    w.separate()
+    let len = to - from
+    w.out.reserve(len + 2)
+    w.out.push_byte('"')
+    let dst = w.out.len()
+    w.out.resize(dst + len, 0)
+    let buf = w.out.slice_mut(0, dst + len)
+    for i in 0..len { buf[dst + i] = buf[from + i] }
+    w.out.push_byte('"')
+}
+
 pub fn Writer.text(mut w: Writer, s: str) {
     w.separate()
     std.json.push_str_with(mut w.out, s, std.json.PutStrOptions {})
 }
 
 /// Writes `n` as a string like `"0x1F"`.
+@inline
 pub fn Writer.hex(mut w: Writer, n: u64) {
     w.separate()
-    w.out.push_str("\"0x")
+    w.out.push_bytes(b"\"0x")
     w.out.push_hex(n, 1, .Upper)
     w.out.push_byte('"')
 }

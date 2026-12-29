@@ -4,10 +4,14 @@ namespace sigmaker
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let start = std.perf.now_ns()
     provide { Win32, std.os.Libc } {
-        let c = cli.parse(std.os.args(), program_name(), terminal()) catch { cli.Exit { code, to_stderr, text } => {
-            // Nobody is left to tell when the stream is closed.
-            if to_stderr { std.sys.Stdio.write_err_bytes(text) ?? () } else { std.sys.Stdio.write_out(text) ?? () }
-            return code
+        let args = std.os.args()
+        // Avoid Win32/env/TTY probes unless help, version, or a parse error actually needs them.
+        let c = cli.parse(args, "", cli.Term { width: 100, color_out: false, color_err: false }) catch { cli.Exit { .. } => {
+            cli.parse(args, program_name(), terminal()) catch { cli.Exit { code, to_stderr, text } => {
+                // Nobody is left to tell when the stream is closed.
+                if to_stderr { std.sys.Stdio.write_err_bytes(text) ?? () } else { std.sys.Stdio.write_out(text) ?? () }
+                return code
+            } }
         } }
         provide { std.tasks.PoolTasks, PoolLimit(c.threads) } {
             run(c, start) catch { Fail { why } => {
@@ -44,9 +48,14 @@ priv fn run_on(data: [u8], c: Cli, start: u64) -> u8
     let bin = binary.load(c.binary, data, c.load)?
     let loaded = std.perf.now_ns()
 
-    if c.verb is .Info | .Funcs {
-        let funcs = Functions.build(bin)
-        try { if c.verb is .Info { write_info(c, bin, funcs, start)? } else { write_funcs(c, bin, funcs, start)? } } catch { e => fail unwritten(e) }
+    if c.verb is .Info {
+        let func_count = Functions.count_par(bin)
+        write_info_count(c, bin, func_count, start) catch { e => fail unwritten(e) }
+        return 0
+    }
+    if c.verb is .Funcs {
+        let entries = Functions.entries_par(bin)
+        write_func_entries(c, bin, entries, start) catch { e => fail unwritten(e) }
         return 0
     }
 
@@ -62,22 +71,38 @@ priv fn run_on(data: [u8], c: Cli, start: u64) -> u8
     }
     if c.verb is .Serve || may_name_symbols(jobs) { bin.index_names() }
     let engine = Engine.new(bin, c.scope)?
-    let build = engine.wants_filter(c.index, queries)
+    let indexed = engine.wants_filter(c.index, queries)
+    // One-shot `scan` batches with `--index auto` use MultiScan (single pass, no 55 MB allocation);
+    // everything else that wants an index builds the work-stealing haystack Filter.
+    let use_multiscan = !(c.verb is .Serve) && c.index is .Auto && c.verb is .Scan && jobs.len() >= 2
+    let build_haystack = indexed && !use_multiscan
     let funcs = Functions {}
     let filter: Option<Filter> = .None
-    scope {
-        let t = fork { Functions.build(bin) }
-        if build { filter = .Some(Filter.build(engine)) }
-        funcs = t.join_ok()
+    if c.verb is .Serve {
+        scope {
+            let t = fork { Functions.build_par(bin) }
+            if build_haystack { filter = .Some(Filter.build(engine)) }
+            funcs = t.join_ok()
+        }
+    } else if build_haystack {
+        let compact = c.index is .Auto
+        scope {
+            let t = fork { Functions.lazy(bin) }
+            filter = .Some(Filter.build_with(engine, compact))
+            funcs = t.join_ok()
+        }
+    } else {
+        funcs = Functions.lazy(bin)
     }
     let index_ns = if filter is .Some(f) { f.build_ns } else { 0 }
     engine.filter = filter
     let q = Session { bin, funcs, engine }
+    let build = indexed
     if c.verbose {
         std.sys.Stdio.eprintln("[sigmaker] index built=$build regions=${q.engine.regions.len()} scan_bytes=${q.engine.scan_bytes} time=${verbose_ms(index_ns.to_f64() / 1e6)}")
     }
     if c.verb is .Serve {
-        serve(q, c, millis(loaded - start)) catch { e => fail Fail { why: "serve I/O error: ${unwritten(e).why}" } }
+        serve(mut q, c, millis(loaded - start)) catch { e => fail Fail { why: "serve I/O error: ${unwritten(e).why}" } }
         return 0
     }
 
@@ -123,20 +148,23 @@ priv fn failures(results: Vec<JobResult>) -> u64 {
 }
 
 /// Answers one NDJSON request per line until EOF or `quit`. Bad input only fails its own line.
-priv fn serve(q: Session, c: Cli, load_ms: f64) needs { Win32, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn serve(mut q: Session, c: Cli, load_ms: f64) needs { Win32, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     if c.ready {
-        send(.None) { mut w =>
-            put_bool(mut w, "ready", true)
-            put_text(mut w, "binary", q.bin.path)
-            put_arch(mut w, q.bin.arch)
-            put_hex(mut w, "image_base", q.bin.image_base)
-            put_text(mut w, "scope", c.scope)
-            put_bool(mut w, "indexed", q.engine.filter is .Some(_))
-            put_bool(mut w, "avx2", has_avx2())
-            put_uint(mut w, "functions", q.funcs.entries.len())
-            put_ms(mut w, "load_ms", load_ms)
-            put_ms(mut w, "index_ms", if q.engine.filter is .Some(f) { millis(f.build_ns) } else { 0.0 })
-        }?
+        let w = json.Writer.with_capacity(false, 256)
+        w.begin_object()
+        put_arch(mut w, q.bin.arch)
+        put_bool(mut w, "avx2", has_avx2())
+        put_text(mut w, "binary", q.bin.path)
+        put_uint(mut w, "functions", q.funcs.entries.len())
+        put_hex(mut w, "image_base", q.bin.image_base)
+        put_ms(mut w, "index_ms", if q.engine.filter is .Some(f) { millis(f.build_ns) } else { 0.0 })
+        put_bool(mut w, "indexed", q.engine.filter is .Some(_))
+        put_ms(mut w, "load_ms", load_ms)
+        put_bool(mut w, "ready", true)
+        put_text(mut w, "scope", c.scope)
+        w.end_object()
+        w.out.push_byte('\n')
+        std.sys.Stdio.write_out(w.out)?
     }
     let input = std.bytes.Bytes.new()
     let scanned: u64 = 0
@@ -152,12 +180,12 @@ priv fn serve(q: Session, c: Cli, load_ms: f64) needs { Win32, std.sys.Stdio, st
         let line = d[..end].to_vec()
         input.consume(std.num.min(end + 1, d.len()))
         scanned = 0
-        if !answer_line(q, c.jobs, line)? { return }
+        if !answer_line(mut q, c.jobs, line)? { return }
     }
 }
 
 /// Answers one request line and says whether to go on.
-priv fn answer_line(q: Session, d: JobDefaults, raw: [u8]) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn answer_line(mut q: Session, d: JobDefaults, raw: [u8]) -> bool needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let line = raw
     while line.len() > 0 && is_blank(line[0]) { line = line[1..] }
     while line.len() > 0 && is_blank(line[line.len() - 1]) { line = line[..line.len() - 1] }
@@ -170,17 +198,21 @@ priv fn answer_line(q: Session, d: JobDefaults, raw: [u8]) -> bool needs { std.s
     let id = req.field("id")
     let op: str = if req.field("op") is .Some(v) && v.as_text() is .Some(s) { s.to_owned() } else { "" }
     if op == "quit" || op == "exit" {
-        send(id) { mut w =>
-            put_bool(mut w, "ok", true)
-            put_text(mut w, "op", "quit")
-        }?
+        let w = json.Writer.with_capacity(false, 64)
+        w.begin_object()
+        if id is .Some(v) { w.raw_key("id"); w.value(v) }
+        put_bool(mut w, "ok", true)
+        put_raw(mut w, "op", "quit")
+        w.end_object()
+        w.out.push_byte('\n')
+        std.sys.Stdio.write_out(w.out)?
         return false
     }
     if op == "info" {
         send(id) { mut w =>
             put_bool(mut w, "ok", true)
-            put_text(mut w, "op", "info")
-            w.key("info")
+            put_raw(mut w, "op", "info")
+            w.raw_key("info")
             put_info(mut w, q.bin, q.funcs)
         }?
     } else if op == "batch" {
@@ -190,38 +222,67 @@ priv fn answer_line(q: Session, d: JobDefaults, raw: [u8]) -> bool needs { std.s
             reply_error(id, .Some("batch"), "invalid 'jobs' array: $why")?
             return true
         } }
-        let results = q.run(jobs, d)
+        let results = q.run_serve(jobs, d)
         let failed = failures(results)
-        send(id) { mut w =>
-            put_bool(mut w, "ok", failed == 0)
-            put_text(mut w, "op", "batch")
-            put_uint(mut w, "total", results.len())
+        let elapsed = millis(std.perf.now_ns() - t0)
+        if results.len() >= 128 {
+            let head = json.Writer.with_capacity(false, 128)
+            head.begin_object()
+            put_ms(mut head, "elapsed_ms", elapsed)
+            put_uint(mut head, "failed", failed)
+            if id is .Some(v) { head.raw_key("id"); head.value(v) }
+            put_bool(mut head, "ok", failed == 0)
+            put_raw(mut head, "op", "batch")
+            head.raw_key("results")
+            head.out.push_byte('[')
+            let parts = format_results_json_par(results, q.bin, d)
+            let foot = std.bytes.Bytes.with_capacity(32)
+            foot.push_bytes(b"],\"total\":")
+            foot.push_u64(results.len())
+            foot.push_bytes(b"}\n")
+            std.sys.Stdio.write_out(head.out)?
+            for part in parts { std.sys.Stdio.write_out(part)? }
+            std.sys.Stdio.write_out(foot)?
+        } else {
+            let w = json.Writer.with_capacity(false, results.len() * 640 + 128)
+            w.begin_object()
+            put_ms(mut w, "elapsed_ms", elapsed)
             put_uint(mut w, "failed", failed)
-            put_ms(mut w, "elapsed_ms", millis(std.perf.now_ns() - t0))
-            w.key("results")
+            if id is .Some(v) { w.raw_key("id"); w.value(v) }
+            put_bool(mut w, "ok", failed == 0)
+            put_raw(mut w, "op", "batch")
+            w.raw_key("results")
             w.begin_array()
             for r in results { put_result(mut w, r, q.bin, d) }
             w.end_array()
-        }?
+            put_uint(mut w, "total", results.len())
+            w.end_object()
+            w.out.push_byte('\n')
+            std.sys.Stdio.write_out(w.out)?
+        }
     } else {
         let job = json.request_of(req) catch { Fail { why } => {
             reply_error(id, .None, "invalid request: $why")?
             return true
         } }
-        let w = json.Writer.new(false)
-        for r in q.run([job], d) { put_result(mut w, r, q.bin, d) }
-        w.out.push_str("\n")
+        let w = json.Writer.with_capacity(false, 640)
+        for r in q.run_serve([job], d) { put_result(mut w, r, q.bin, d) }
+        w.out.push_byte('\n')
         std.sys.Stdio.write_out(w.out)?
     }
     true
 }
 
 priv fn reply_error(id: Option<view json.Value>, op: Option<str>, why: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    send(id) { mut w =>
-        put_bool(mut w, "ok", false)
-        if op is .Some(s) { put_text(mut w, "op", s) }
-        put_text(mut w, "error", why)
-    }?
+    let w = json.Writer.with_capacity(false, 128)
+    w.begin_object()
+    put_text(mut w, "error", why)
+    if id is .Some(v) { w.raw_key("id"); w.value(v) }
+    put_bool(mut w, "ok", false)
+    if op is .Some(s) { put_text(mut w, "op", s) }
+    w.end_object()
+    w.out.push_byte('\n')
+    std.sys.Stdio.write_out(w.out)?
 }
 
 /// Writes one response object with its keys sorted, and the request's id if there is one.

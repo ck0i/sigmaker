@@ -1,15 +1,14 @@
 /// Searches the scanned sections for signatures.
 namespace sigmaker
 
-/// Start positions covered by one filter bit.
-const BLOCK: u64 = 1024
+/// Alignment for flat region bases (divisible by both 1 KiB and 2 KiB filter blocks).
+const BLOCK: u64 = 2048
 /// Only the first `REACH` pattern bytes are looked up in the filter.
 const REACH: u64 = 64
 const CLASSES: u64 = 4096
 /// 512 blocks fill one cache line of a class row.
 const LINE_WORDS: u64 = 8
-const LINE_BYTES: u64 = LINE_WORDS * 64 * BLOCK
-const MAX_ROW_WORDS: u64 = 8 * LINE_WORDS
+const MAX_ROW_WORDS: u64 = 16
 const MAX_ROWS: u64 = 16
 
 @derive(Copy)
@@ -69,6 +68,8 @@ pub struct Filter {
     /// Little-endian words. Bytes come zeroed from the OS without touching the pages first.
     bits: Vec<u8>
     row_words: u64
+    /// Log2 of bytes per block: 10 (1 KiB) or 11 (2 KiB).
+    block_shift: u64
     pub build_ns: u64
 }
 
@@ -81,95 +82,328 @@ priv fn rel32_class(d: [u8], at: u64) -> u64 {
     gram_class(d[at].to_u32() | d[at + 5].to_u32() << 8 | d[at + 6].to_u32() << 16)
 }
 
-pub fn Filter.build(e: Engine) -> Filter needs { std.tasks.Tasks } {
+pub fn Filter.build(e: Engine) -> Filter needs { std.tasks.Tasks } { Filter.build_with(e, false) }
+
+/// Builds the block filter. When `compact` is true on large binaries (>= 32 MiB), uses 2 KiB
+/// blocks to halve memory and build time for one-shot runs; persistent `serve` uses 1 KiB blocks.
+pub fn Filter.build_with(e: Engine, compact: bool) -> Filter needs { std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
-    let row_words = std.num.clamp(div_up(e.total, LINE_BYTES) / 32 * LINE_WORDS, LINE_WORDS, MAX_ROW_WORDS)
-    let slab_bytes = row_words * 64 * BLOCK
+    let block_shift: u64 = if compact && e.total >= 32 * 1024 * 1024 { 11 } else { 10 }
+    let blk = 1u64 << block_shift
+    let row_words: u64 = if block_shift == 11 {
+        LINE_WORDS
+    } else if e.total <= 4 * 1024 * 1024 {
+        1
+    } else if e.total <= 24 * 1024 * 1024 {
+        4
+    } else {
+        MAX_ROW_WORDS
+    }
+    let slab_bytes = row_words * 64 * blk
     let slab_len = CLASSES * row_words * 8
     let bits = std.Vec.zeroed_u8(div_up(e.total, slab_bytes) * slab_len)
     std.tasks.par_for_chunks_mut(mut bits.view_of_mut(), slab_len) { i, mut slab =>
-        // One 64-block column at a time, because a column fits in L1 and a slab doesn't.
-        for word in 0..row_words {
-            let column: [u64; 4096] = [0; 4096]
-            let first = i * slab_bytes + word * 64 * BLOCK
-            fill_column(e.regions, first, first + 64 * BLOCK, mut column)
-            for class in 0..CLASSES { slab.store_u64_le_slice((class * row_words + word) * 8, column[class]) }
-        }
+        build_slab(e.regions, i * slab_bytes, row_words, block_shift, mut slab)
     }
-    Filter { bits, row_words, build_ns: std.perf.now_ns() - t0 }
+    Filter { bits, row_words, block_shift, build_ns: std.perf.now_ns() - t0 }
 }
 
 @overflow(wrap)
-priv fn fill_column(regions: Vec<Region>, from: u64, to: u64, mut column: [u64; 4096]) {
-    for r in regions {
-        let start = from.saturating_sub(r.base)
-        while start < r.data.len() && r.base + start < to {
-            let bit = 1u64 << ((r.base + start) / BLOCK % 64)
-            let d = r.data[start..std.num.min(start + BLOCK + REACH, r.data.len())]
-            let at: u64 = 0
-            while at + 4 <= d.len() {
-                let w = d.load_u32_le(at)
-                column[gram_class(w & 0xFF_FFFF)] |= bit
-                if w & 0xFE == 0xE8 && at + 7 <= d.len() { column[rel32_class(d, at)] |= bit }
-                at += 1
+priv fn build_slab(regions: Vec<Region>, slab_base: u64, row_words: u64, block_shift: u64, mut slab: [u8]) {
+    let row_len = row_words << 3
+    if slab.len() < CLASSES * row_len { return }
+    let col_bytes = 64u64 << block_shift
+    let column: [u64; 4096] = [0; 4096]
+    if row_words == 1 {
+        fill_column(regions, slab_base, slab_base + col_bytes, block_shift, mut column)
+        let c: u64 = 0
+        while c < CLASSES {
+            std.simd.u64x4.store(std.simd.u64x4.load_slice(column, c), mut slab, c << 3)
+            c += 4
+        }
+        return
+    }
+    for word in 0..row_words {
+        if word > 0 {
+            let z = std.simd.u64x4.splat(0)
+            let c: u64 = 0
+            while c < CLASSES {
+                std.simd.u64x4.store_slice(z, mut column, c)
+                c += 4
             }
-            if at + 3 == d.len() {
-                column[gram_class(d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16)] |= bit
-            }
-            start += BLOCK
+        }
+        let first = slab_base + (word << (block_shift + 6))
+        fill_column(regions, first, first + col_bytes, block_shift, mut column)
+        let off = word << 3
+        for class in 0..CLASSES {
+            slab.store_u64_le_slice(off, column[class])
+            off += row_len
         }
     }
 }
 
-/// Classes of a pattern's concrete grams.
+@inline
+@overflow(wrap)
+priv fn hash_32_chunk(d: [u8], at: u64, bit: u64, v_fe: simd<u8, 32>, v_e8: simd<u8, 32>, mut column: [u64; 4096]) {
+    let v = std.simd.u8x32.load_slice(d, at)
+    let rel_m = ((v & v_fe) == v_e8).bitmask()
+    while rel_m != 0 {
+        let k = at + rel_m.trailing_zeros().to_u64()
+        rel_m &= rel_m - 1
+        column[rel32_class(d, k)] |= bit
+    }
+    let p = at
+    let end32 = at + 32
+    while p < end32 {
+        let q = d.load_u64_le(p)
+        column[gram_class((q & 0xFF_FFFF).to_u32())] |= bit
+        column[gram_class(((q >> 8) & 0xFF_FFFF).to_u32())] |= bit
+        column[gram_class(((q >> 16) & 0xFF_FFFF).to_u32())] |= bit
+        column[gram_class(((q >> 24) & 0xFF_FFFF).to_u32())] |= bit
+        p += 4
+    }
+}
+
+@overflow(wrap)
+priv fn fill_column(regions: Vec<Region>, from: u64, to: u64, block_shift: u64, mut column: [u64; 4096]) {
+    let blk = 1u64 << block_shift
+    let v_fe = splat(0xFE)
+    let v_e8 = splat(0xE8)
+    for r in regions {
+        if r.base >= to || r.base + r.data.len() <= from { continue }
+        let start = from.saturating_sub(r.base)
+        let rlen = r.data.len()
+        // For interior blocks, the first `REACH` bytes of block b also cover the tail of block b-1,
+        // so we hash them once with `bit | (bit >> 1)` instead of re-hashing 64 bytes per block.
+        let prev_in_col = false
+        while start < rlen && r.base + start < to {
+            let bit = 1u64 << (((r.base + start) >> block_shift) & 63)
+            let next_start = start + blk
+            let is_last_in_col = next_start >= rlen || r.base + next_start >= to
+            let block_end = if is_last_in_col { std.num.min(start + blk + REACH, rlen) } else { next_start }
+            let d = r.data
+            let at = start
+            if prev_in_col {
+                let both = bit | (bit >> 1)
+                let head_end = std.num.min(start + REACH, block_end)
+                while at + 32 <= head_end && at + 38 <= rlen {
+                    hash_32_chunk(d, at, both, v_fe, v_e8, mut column)
+                    at += 32
+                }
+                while at < head_end && at + 4 <= rlen {
+                    let w = d.load_u32_le(at)
+                    column[gram_class(w & 0xFF_FFFF)] |= both
+                    if w & 0xFE == 0xE8 && at + 7 <= rlen { column[rel32_class(d, at)] |= both }
+                    at += 1
+                }
+                if at < head_end && at + 3 == rlen {
+                    column[gram_class(d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16)] |= both
+                    at += 1
+                }
+            }
+            while at + 32 <= block_end && at + 38 <= rlen {
+                hash_32_chunk(d, at, bit, v_fe, v_e8, mut column)
+                at += 32
+            }
+            while at < block_end && at + 4 <= rlen {
+                let w = d.load_u32_le(at)
+                column[gram_class(w & 0xFF_FFFF)] |= bit
+                if w & 0xFE == 0xE8 && at + 7 <= rlen { column[rel32_class(d, at)] |= bit }
+                at += 1
+            }
+            if at < block_end && at + 3 == rlen {
+                column[gram_class(d[at].to_u32() | d[at + 1].to_u32() << 8 | d[at + 2].to_u32() << 16)] |= bit
+            }
+            prev_in_col = true
+            start = next_start
+        }
+    }
+}
+
+/// Classes of a pattern's concrete grams, ordered rarest/latest first so `Filter.visit` exits after 2-3 rows.
 struct Rows {
     class: [u64; 16]
     len: u64
 }
 
-/// Later grams are preferred, because those are what the previous, shorter candidate didn't have yet.
-priv fn rows_of(p: Pattern) -> Rows {
+/// Fast O(N) check for how many filter grams `p` has, stopping at `need`.
+@overflow(wrap)
+priv fn count_grams(p: Pattern, need: u64) -> u64 {
     let reach = std.num.min(p.bytes.len(), REACH)
-    let b = p.bytes[..reach]
-    let m = p.mask[..reach]
-    let rows = Rows { class: [0; 16], len: 0 }
+    let b = p.bytes
+    let m = p.mask
+    let n: u64 = 0
     let at: u64 = 0
     while at + 3 <= reach {
         if m[at] != 0 && m[at + 1] != 0 && m[at + 2] != 0 {
-            rows.class[rows.len % MAX_ROWS] = gram_class(b[at].to_u32() | b[at + 1].to_u32() << 8 | b[at + 2].to_u32() << 16)
-            rows.len += 1
+            n += 1
+            if n >= need { return n }
         } else if b[at] & 0xFE == 0xE8 && m[at] != 0 && m[at + 1] == 0 && at + 7 <= reach && m[at + 5] != 0 && m[at + 6] != 0 {
-            rows.class[rows.len % MAX_ROWS] = rel32_class(b, at)
-            rows.len += 1
+            n += 1
+            if n >= need { return n }
         }
         at += 1
     }
-    rows.len = std.num.min(rows.len, MAX_ROWS)
+    n
+}
+
+/// Single-pass O(N) selection of up to `MAX_ROWS` distinct classes, walking backwards from the end
+/// of the pattern so distinguishing suffix grams (after shared prologues) are always kept and
+/// ordered rarest-first for immediate early-exit in `Filter.visit`.
+@overflow(wrap)
+priv fn rows_of(p: Pattern) -> Rows {
+    let reach = std.num.min(p.bytes.len(), REACH)
+    let b = p.bytes
+    let m = p.mask
+    let rows = Rows { class: [0; 16], len: 0 }
+    if reach < 3 { return rows }
+    let scores: [u32; 16] = [std.u32.MAX; 16]
+    let pos0: u64 = 255
+    // Walk from the tail backwards: the last bytes are what broke prologue collisions.
+    let at = reach - 3
+    let kept_tail: u64 = 0
+    loop {
+        let cls: u64 = 0
+        let sc: u32 = 0
+        let ok = false
+        if m[at] != 0 && m[at + 1] != 0 && m[at + 2] != 0 {
+            let b0 = b[at]
+            let b1 = b[at + 1]
+            let b2 = b[at + 2]
+            cls = gram_class(b0.to_u32() | (b1.to_u32() << 8) | (b2.to_u32() << 16))
+            sc = BYTE_WEIGHT[b0.to_u64()].to_u32() + BYTE_WEIGHT[b1.to_u64()].to_u32() + BYTE_WEIGHT[b2.to_u64()].to_u32()
+            ok = true
+        } else if b[at] & 0xFE == 0xE8 && m[at] != 0 && m[at + 1] == 0 && at + 7 <= reach && m[at + 5] != 0 && m[at + 6] != 0 {
+            cls = rel32_class(b, at)
+            sc = BYTE_WEIGHT[b[at].to_u64()].to_u32() + BYTE_WEIGHT[b[at + 5].to_u64()].to_u32() + BYTE_WEIGHT[b[at + 6].to_u64()].to_u32()
+            ok = true
+        }
+        if ok {
+            // Favor later grams over common prologue bytes, and always retain the final 2 distinct grams.
+            let bonus = (at * 32).to_u32()
+            sc = if sc > bonus { sc - bonus } else { 1 }
+            if kept_tail < 2 { sc >>= 1 }
+            if pos0 != 255 && (if pos0 >= at { pos0 - at } else { at - pos0 }) < 3 { sc += 6000 }
+            let dup = for j in 0..rows.len {
+                if rows.class[j] == cls { break true }
+            } else { false }
+            if !dup {
+                kept_tail += 1
+                if rows.len < MAX_ROWS || sc < scores[MAX_ROWS - 1] {
+                    let ins = if rows.len < MAX_ROWS { rows.len } else { MAX_ROWS - 1 }
+                    if rows.len < MAX_ROWS { rows.len += 1 }
+                    while ins > 0 && sc < scores[ins - 1] {
+                        rows.class[ins] = rows.class[ins - 1]
+                        scores[ins] = scores[ins - 1]
+                        ins -= 1
+                    }
+                    rows.class[ins] = cls
+                    scores[ins] = sc
+                    if ins == 0 { pos0 = at }
+                }
+            }
+        }
+        if at == 0 { break }
+        at -= 1
+    }
     rows
 }
 
 /// Calls `scan` with every block-sized part of `[from, to)` that may hold a match start, until it
 /// answers `false`.
+@overflow(wrap)
 priv fn Filter.visit(f: Filter, rows: Rows, from: u64, to: u64, scan: (u64, u64) -> bool) -> bool {
-    let row_len = f.row_words * 8
-    let slab_bytes = f.row_words * 64 * BLOCK
+    let rw = f.row_words
+    let bshift = f.block_shift
+    let blk = 1u64 << bshift
+    let col_shift = bshift + 6
+    let col_bytes = 64u64 << bshift
+    let row_len = rw << 3
+    let slab_bytes = rw << col_shift
+    let slab_len = CLASSES * row_len
+    let rlen = std.num.min(rows.len, MAX_ROWS)
+    if rlen == 0 || slab_bytes == 0 { return true }
+
+    // Precompute byte offsets once per query so the inner slab loop has no multiplies or class checks.
+    let roff: [u64; 16] = [0; 16]
+    for k in 0..rlen { roff[k] = (rows.class[k] & 4095) * row_len }
+    let r0 = roff[0]
+    let r1 = if rlen >= 2 { roff[1] } else { r0 }
+    let r2 = if rlen >= 3 { roff[2] } else { r1 }
+
     let i = from / slab_bytes
-    while i * slab_bytes < to {
-        let slab = f.bits[i * CLASSES * row_len..(i + 1) * CLASSES * row_len]
-        let live: [u64; 64] = [std.u64.MAX; 64]
-        for k in 0..rows.len {
-            let row = slab[rows.class[k] * row_len..(rows.class[k] + 1) * row_len]
-            for w in 0..std.num.min(f.row_words, MAX_ROW_WORDS) { live[w] &= row.load_u64_le(w * 8) }
-        }
-        for w in 0..std.num.min(f.row_words, MAX_ROW_WORDS) {
-            let word = live[w]
+    if rw == 1 {
+        while i * slab_bytes < to {
+            let slab_base = i * slab_bytes
+            let slab = f.bits[i * slab_len..(i + 1) * slab_len]
+            if slab.len() < slab_len { break }
+            let word = slab.load_u64_le(r0) & slab.load_u64_le(r1)
+            if rlen >= 3 && word != 0 {
+                word &= slab.load_u64_le(r2)
+                let k: u64 = 3
+                while k < rlen && word != 0 {
+                    word &= slab.load_u64_le(roff[k])
+                    k += 1
+                }
+            }
             while word != 0 {
-                let start = i * slab_bytes + (w * 64 + word.trailing_zeros()) * BLOCK
+                let start = slab_base + (word.trailing_zeros() << bshift)
                 word &= word - 1
                 let lo = std.num.max(start, from)
-                let hi = std.num.min(start + BLOCK, to)
+                let hi = std.num.min(start + blk, to)
                 if lo < hi && !scan(lo, hi) { return false }
             }
+            i += 1
+        }
+        return true
+    }
+
+    let zero = std.simd.u64x4.splat(0)
+    while i * slab_bytes < to {
+        let slab_base = i * slab_bytes
+        let slab = f.bits[i * slab_len..(i + 1) * slab_len]
+        if slab.len() < slab_len { break }
+        let first_w = if from > slab_base { ((from - slab_base) >> col_shift) & ~3u64 } else { 0 }
+        let last_w = if to < slab_base + slab_bytes {
+            std.num.min((div_up(to - slab_base, col_bytes) + 3) & ~3u64, rw)
+        } else {
+            rw
+        }
+        let w = first_w
+        while w + 4 <= last_w {
+            let w_off = w << 3
+            // Issue the first 2-3 row loads together to saturate load ports before branching on zero.
+            let v = if rlen >= 3 {
+                std.simd.u64x4.load(slab, r0 + w_off)
+                    & std.simd.u64x4.load(slab, r1 + w_off)
+                    & std.simd.u64x4.load(slab, r2 + w_off)
+            } else if rlen == 2 {
+                std.simd.u64x4.load(slab, r0 + w_off) & std.simd.u64x4.load(slab, r1 + w_off)
+            } else {
+                std.simd.u64x4.load(slab, r0 + w_off)
+            }
+            if !(v == zero).all() {
+                let k: u64 = 3
+                while k < rlen {
+                    v = v & std.simd.u64x4.load(slab, roff[k] + w_off)
+                    if (v == zero).all() { break }
+                    k += 1
+                }
+                if !(v == zero).all() {
+                    let words = v.to_array()
+                    for lane in 0..4u64 {
+                        let word = words[lane]
+                        while word != 0 {
+                            let start = slab_base + (((w + lane) << 6) + word.trailing_zeros()) * blk
+                            word &= word - 1
+                            let lo = std.num.max(start, from)
+                            let hi = std.num.min(start + blk, to)
+                            if lo < hi && !scan(lo, hi) { return false }
+                        }
+                    }
+                }
+            }
+            w += 4
         }
         i += 1
     }
@@ -243,10 +477,17 @@ priv fn Engine.scan_span(e: Engine, p: Pattern, anchors: Option<(u64, u64)>, fro
         let hi = std.num.min(to - r.base, (r.data.len() + 1).saturating_sub(p.bytes.len()))
         if lo >= hi { continue }
         let more = if anchors is .Some(a) {
-            let col_a = r.data[lo + a.0..hi + a.0]
-            let col_b = r.data[lo + a.1..hi + a.1]
-            each_pair(col_a, p.bytes[a.0], col_b, p.bytes[a.1]) { i =>
-                p.match_len(r.data[lo + i..]) < p.bytes.len() || on_match(r.base + lo + i)
+            if a.0 == a.1 {
+                let col_a = r.data[lo + a.0..hi + a.0]
+                each_byte(col_a, p.bytes[a.0]) { i =>
+                    p.match_len(r.data[lo + i..]) < p.bytes.len() || on_match(r.base + lo + i)
+                }
+            } else {
+                let col_a = r.data[lo + a.0..hi + a.0]
+                let col_b = r.data[lo + a.1..hi + a.1]
+                each_pair(col_a, p.bytes[a.0], col_b, p.bytes[a.1]) { i =>
+                    p.match_len(r.data[lo + i..]) < p.bytes.len() || on_match(r.base + lo + i)
+                }
             }
         } else {
             let i = lo
@@ -282,6 +523,7 @@ priv fn pick_anchors(p: Pattern) -> Option<(u64, u64)> {
 }
 
 /// Calls `f` with every `i` where `a[i] == x && b[i] == y`, in ascending order, until it answers `false`.
+@overflow(wrap)
 priv fn each_pair(a: [u8], x: u8, b: [u8], y: u8, f: u64 -> bool) -> bool {
     let n = std.num.min(a.len(), b.len())
     let vx = splat(x)
@@ -290,7 +532,7 @@ priv fn each_pair(a: [u8], x: u8, b: [u8], y: u8, f: u64 -> bool) -> bool {
     while i + 64 <= n {
         let lo = (std.simd.u8x32.load_slice(a, i) == vx) & (std.simd.u8x32.load_slice(b, i) == vy)
         let hi = (std.simd.u8x32.load_slice(a, i + 32) == vx) & (std.simd.u8x32.load_slice(b, i + 32) == vy)
-        let m = lo.bitmask().to_u64() | hi.bitmask().to_u64() << 32
+        let m = lo.bitmask().to_u64() | (hi.bitmask().to_u64() << 32)
         while m != 0 {
             if !f(i + m.trailing_zeros()) { return false }
             m &= m - 1
@@ -304,6 +546,78 @@ priv fn each_pair(a: [u8], x: u8, b: [u8], y: u8, f: u64 -> bool) -> bool {
     true
 }
 
+/// Fast single-byte SIMD scan when a pattern has only one concrete byte.
+@overflow(wrap)
+priv fn each_byte(a: [u8], x: u8, f: u64 -> bool) -> bool {
+    let n = a.len()
+    let vx = splat(x)
+    let i: u64 = 0
+    while i + 64 <= n {
+        let lo = std.simd.u8x32.load_slice(a, i) == vx
+        let hi = std.simd.u8x32.load_slice(a, i + 32) == vx
+        let m = lo.bitmask().to_u64() | (hi.bitmask().to_u64() << 32)
+        while m != 0 {
+            if !f(i + m.trailing_zeros()) { return false }
+            m &= m - 1
+        }
+        i += 64
+    }
+    while i < n {
+        if a[i] == x && !f(i) { return false }
+        i += 1
+    }
+    true
+}
+
+/// Whether `p` matches anywhere in the scanned binary other than at `home`.
+pub fn Engine.has_collision(e: Engine, p: Pattern, home: u64) -> bool needs { std.tasks.Tasks } {
+    if e.total >= 2 * SPAN && !e.filterable_strong(p) {
+        let hit: Atomic<bool> = Atomic.new(false)
+        let step = e.balanced_span()
+        let starts = [i * step for i in 0..div_up(e.total, step)]
+        let _ = std.tasks.par_map_dynamic(starts, 1) { from =>
+            if hit.load(.Relaxed) { return 0u8 }
+            let to = std.num.min(from + step, e.total)
+            let _ = e.visit(p, from, to, { pos =>
+                if pos != home {
+                    hit.store(true, .Relaxed)
+                    return false
+                }
+                !hit.load(.Relaxed)
+            })
+            0u8
+        }
+        if hit.into_inner() { return true }
+    } else if e.filter is .Some(f) {
+        // Check `home`'s own slab first: nearby functions in the same translation unit catch most
+        // collisions immediately without walking the rest of the filter.
+        let anchors = pick_anchors(p)
+        let rows = rows_of(p)
+        if rows.len > 0 {
+            let slab_bytes = f.row_words << (f.block_shift + 6)
+            let s_lo = (home / slab_bytes) * slab_bytes
+            let s_hi = std.num.min(s_lo + slab_bytes, e.total)
+            if !f.visit(rows, s_lo, s_hi, { lo, hi => e.scan_span(p, anchors, lo, hi, { pos => pos == home }) }) { return true }
+            if s_lo > 0 && !f.visit(rows, 0, s_lo, { lo, hi => e.scan_span(p, anchors, lo, hi, { pos => pos == home }) }) { return true }
+            if s_hi < e.total && !f.visit(rows, s_hi, e.total, { lo, hi => e.scan_span(p, anchors, lo, hi, { pos => pos == home }) }) { return true }
+        } else {
+            if !e.scan_span(p, anchors, 0, e.total, { pos => pos == home }) { return true }
+        }
+    } else {
+        if !e.visit(p, 0, e.total, { pos => pos == home }) { return true }
+    }
+    for r in e.regions {
+        if r.zero_tail == 0 { continue }
+        let back: u64 = 0
+        while back <= r.data.len() && back < p.bytes.len() {
+            let offset = r.data.len() - back
+            if r.base + offset != home && r.match_len(offset, p) == p.bytes.len() { return true }
+            back += 1
+        }
+    }
+    false
+}
+
 /// The smallest allowed end such that `stream[start..end]` matches nowhere but at its own address.
 ///
 /// Every collision found tells exactly how many bytes it shares with the stream, so the candidate
@@ -313,30 +627,109 @@ priv fn each_pair(a: [u8], x: u8, b: [u8], y: u8, f: u64 -> bool) -> bool {
 /// change it.
 pub fn Engine.shortest_unique(e: Engine, s: Stream, start: u64, ends: Ends) -> Option<u64> needs { std.tasks.Tasks } {
     let .Some(first) = ends.next(s, start, start) else { return .None }
-    // A collision with a longer end rules out all shorter ones too, so start at the first end the
-    // filter can work with. Only if that one is already unique do the shorter ones need the slow pass.
+    // When bounded by a best-so-far rank (`minimal` / `xref`), check the longest allowed end first:
+    // it has the most concrete grams for the filter, and a single collision rejects the start immediately.
+    if ends.beat < WORST {
+        let .Some(max_end) = ends.max_end(s, start) else { return .None }
+        if max_end > first {
+            let .Some(home) = e.position_of(s.va.wrapping_add(start)) else { return .None }
+            if e.has_collision(s.pattern(start, max_end), home) { return .None }
+            let shorter = e.shortest_unique_unbounded(s, start, first, Ends { cap: std.num.min(ends.cap, max_end - 1), ..ends })
+            return .Some(shorter ?? max_end)
+        }
+    }
+    e.shortest_unique_unbounded(s, start, first, ends)
+}
+
+priv fn Engine.shortest_unique_unbounded(e: Engine, s: Stream, start: u64, first: u64, ends: Ends) -> Option<u64> needs { std.tasks.Tasks } {
+    if e.filter is .None { return e.unique_from(s, start, first, ends) }
+    // On large binaries, short 5-byte entry prologues (`48 89 5C 24 08`) and wildcard-headed xref
+    // prefixes (`E8 ?? ?? ?? ??`) match hundreds of blocks before growing past the shared prefix.
+    // Probing a slightly longer seed first rejects all shorter ends in one selective filter pass;
+    // when the seed is already unique, binary search narrows down `[first..seed)` in 2-3 checks.
     let seed = first
-    while e.filter is .Some(_) && !e.filterable(s.pattern(start, seed)) {
-        let .Some(next) = ends.next(s, start, seed + 1) else { return e.unique_from(s, start, first, ends) }
-        seed = next
+    if ends.bytewise && e.total >= 4 * 1024 * 1024 && ends.floor < ends.cap {
+        let probe_len: u64 = if e.total >= 32 * 1024 * 1024 { 16 } else { 12 }
+        if ends.next(s, start, start.saturating_add(probe_len)) is .Some(probed) { seed = probed }
+        while count_grams(s.pattern(start, seed), 2) < 2 {
+            let .Some(next) = ends.next(s, start, seed + 1) else { break }
+            seed = next
+        }
+    } else {
+        let want: u64 = if e.total >= 4 * 1024 * 1024 {
+            if count_grams(s.pattern(start, first), 2) < 2 { 4 } else { 2 }
+        } else { 1 }
+        while count_grams(s.pattern(start, seed), want) < want {
+            let .Some(next) = ends.next(s, start, seed + 1) else { break }
+            seed = next
+        }
     }
     let end = e.unique_from(s, start, seed, ends)
     if seed == first || end != .Some(seed) { return end }
-    let shorter = e.unique_from(s, start, first, Ends { cap: std.num.min(ends.cap, seed - 1), ..ends })
-    .Some(shorter ?? seed)
+    // `seed` is already unique; narrow `[first..seed]` via binary search when small.
+    let .Some(home) = e.position_of(s.va.wrapping_add(start)) else { return .Some(seed) }
+    let cands: [u64; 32] = [0; 32]
+    let n_cands: u64 = 0
+    let cur = first
+    while cur < seed && n_cands < 32 {
+        cands[n_cands] = cur
+        n_cands += 1
+        let .Some(next) = ends.next(s, start, cur + 1) else { break }
+        cur = next
+    }
+    if cur < seed {
+        let shorter = e.unique_from(s, start, first, Ends { cap: std.num.min(ends.cap, seed - 1), ..ends })
+        return .Some(shorter ?? seed)
+    }
+    let lo: u64 = 0
+    let hi = n_cands
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if e.has_collision(s.pattern(start, cands[mid]), home) { lo = mid + 1 } else { hi = mid }
+    }
+    .Some(if lo < n_cands { cands[lo] } else { seed })
 }
 
-priv fn Engine.filterable(e: Engine, p: Pattern) -> bool { e.filter is .Some(_) && rows_of(p).len > 0 }
+priv fn Engine.filterable_strong(e: Engine, p: Pattern) -> bool {
+    if e.filter is .None { return false }
+    let need: u64 = if e.total >= 16 * 1024 * 1024 { 3 } else if e.total >= 4 * 1024 * 1024 { 2 } else { 1 }
+    count_grams(p, need) >= need
+}
 
 /// Stands for "no allowed end is long enough" in the shared end.
-const NO_END: u64 = std.u64.MAX
+pub const NO_END: u64 = std.u64.MAX
+
+priv fn Engine.balanced_span(e: Engine) -> u64 needs { std.tasks.Tasks } {
+    let width = std.num.max(std.tasks.Tasks.width(), 1)
+    std.num.clamp(div_up(e.total, width * 4), 256 * 1024, SPAN)
+}
 
 /// `shortest_unique`, knowing that no end before `first` is allowed or unique.
 priv fn Engine.unique_from(e: Engine, s: Stream, start: u64, first: u64, ends: Ends) -> Option<u64> needs { std.tasks.Tasks } {
     let .Some(home) = e.position_of(s.va.wrapping_add(start)) else { return .None }
     let end: Atomic<u64> = Atomic.new(first)
-    if e.total >= 2 * SPAN && !e.filterable(s.pattern(start, first)) {
-        std.tasks.par_for(e.spans()) { from => e.walk(s, start, ends, home, from, std.num.min(from + SPAN, e.total), end) }
+    if e.total >= 2 * SPAN && !e.filterable_strong(s.pattern(start, first)) {
+        // Pre-seed on a tiny local window around `home` so common prologues jump to rare anchors
+        // before all worker threads scan the full binary.
+        let lo = home.saturating_sub(32 * 1024)
+        let hi = std.num.min(home.saturating_add(32 * 1024), e.total)
+        e.walk(s, start, ends, home, lo, hi, end)
+        if end.load(.Relaxed) != NO_END {
+            let step = e.balanced_span()
+            let starts = [i * step for i in 0..div_up(e.total, step)]
+            let _ = std.tasks.par_map_dynamic(starts, 1) { from =>
+                e.walk(s, start, ends, home, from, std.num.min(from + step, e.total), end)
+                0u8
+            }
+        }
+    } else if e.filter is .Some(f) && ends.floor < ends.cap && e.total > (f.row_words << (f.block_shift + 6)) {
+        // Visit `home`'s own slab first so shared prologues jump past the common prefix before scanning other slabs.
+        let slab_bytes = f.row_words << (f.block_shift + 6)
+        let s_lo = (home / slab_bytes) * slab_bytes
+        let s_hi = std.num.min(s_lo + slab_bytes, e.total)
+        e.walk(s, start, ends, home, s_lo, s_hi, end)
+        if end.load(.Relaxed) != NO_END && s_lo > 0 { e.walk(s, start, ends, home, 0, s_lo, end) }
+        if end.load(.Relaxed) != NO_END && s_hi < e.total { e.walk(s, start, ends, home, s_hi, e.total, end) }
     } else {
         e.walk(s, start, ends, home, 0, e.total, end)
     }
@@ -386,6 +779,506 @@ priv fn raise(end: Atomic<u64>, s: Stream, start: u64, ends: Ends, shared: u64) 
 
 /// Starts of the `SPAN`-sized pieces of the position space.
 priv fn Engine.spans(e: Engine) -> Vec<u64> { [i * SPAN for i in 0..div_up(e.total, SPAN)] }
+
+// --- Strided multi-pattern scanner (MultiScan) ---
+//
+// Answers a batch of `shortest_unique` or `scan` queries in a single parallel pass over the binary
+// without allocating a haystack-sized Bloom filter. Each indexed pattern provides one concrete g-byte
+// gram for every residue mod `stride`, so sampling only positions `0, stride, 2*stride, ...` is
+// guaranteed to hit every occurrence of every pattern at any alignment exactly once.
+
+pub struct ScanQuery {
+    pub sig: Sig
+    pub limit: u64
+    pub collect: bool
+}
+
+@derive(Copy)
+struct GramEntry {
+    gram: u32
+    idx: u32
+    off: u16
+}
+
+struct GramIndex {
+    gram_len: u64
+    stride: u64
+    max_off: u64
+    bit_shift: u32
+    bucket_shift: u32
+    bitset: Vec<u64>
+    offsets: Vec<u32>
+    entries: Vec<GramEntry>
+    fallback: Vec<u64>
+}
+
+@derive(Copy)
+struct RegSpan {
+    reg: u64
+    lo: u64
+    hi: u64
+}
+
+const GRAM_HASH_MUL: u32 = 0x9E37_79B1
+
+@overflow(wrap)
+priv fn pick_residue_grams(p: Pattern, gram_len: u64, stride: u64, mut out_grams: [u32; 8], mut out_offs: [u16; 8]) -> bool {
+    let reach = std.num.min(p.bytes.len(), REACH)
+    if reach < gram_len { return false }
+    let best_score: [u32; 8] = [std.u32.MAX; 8]
+    let b = p.bytes
+    let m = p.mask
+    let at: u64 = 0
+    if gram_len == 4 {
+        while at + 4 <= reach {
+            if m[at] != 0 && m[at + 1] != 0 && m[at + 2] != 0 && m[at + 3] != 0 {
+                let r = at % stride
+                let sc = BYTE_WEIGHT[b[at].to_u64()].to_u32() + BYTE_WEIGHT[b[at + 1].to_u64()].to_u32()
+                    + BYTE_WEIGHT[b[at + 2].to_u64()].to_u32() + BYTE_WEIGHT[b[at + 3].to_u64()].to_u32()
+                if sc < best_score[r] {
+                    best_score[r] = sc
+                    out_grams[r] = b.load_u32_le(at)
+                    out_offs[r] = at.to_u16()
+                }
+            }
+            at += 1
+        }
+    } else if gram_len == 3 {
+        while at + 3 <= reach {
+            if m[at] != 0 && m[at + 1] != 0 && m[at + 2] != 0 {
+                let r = at % stride
+                let sc = BYTE_WEIGHT[b[at].to_u64()].to_u32() + BYTE_WEIGHT[b[at + 1].to_u64()].to_u32()
+                    + BYTE_WEIGHT[b[at + 2].to_u64()].to_u32()
+                if sc < best_score[r] {
+                    best_score[r] = sc
+                    out_grams[r] = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+                    out_offs[r] = at.to_u16()
+                }
+            }
+            at += 1
+        }
+    } else {
+        while at + 2 <= reach {
+            if m[at] != 0 && m[at + 1] != 0 {
+                let r = at % stride
+                let sc = BYTE_WEIGHT[b[at].to_u64()].to_u32() + BYTE_WEIGHT[b[at + 1].to_u64()].to_u32()
+                if sc < best_score[r] {
+                    best_score[r] = sc
+                    out_grams[r] = b[at].to_u32() | (b[at + 1].to_u32() << 8)
+                    out_offs[r] = at.to_u16()
+                }
+            }
+            at += 1
+        }
+    }
+    for r in 0..stride {
+        if best_score[r] == std.u32.MAX { return false }
+    }
+    true
+}
+
+priv fn qualifies(p: Pattern, gram_len: u64, stride: u64) -> bool {
+    let reach = std.num.min(p.bytes.len(), REACH)
+    if reach < gram_len { return false }
+    let mask_bits: u32 = 0
+    let need = (1u32 << stride.to_u32()) - 1
+    let m = p.mask
+    let at: u64 = 0
+    if gram_len == 4 {
+        while at + 4 <= reach {
+            if m[at] != 0 && m[at + 1] != 0 && m[at + 2] != 0 && m[at + 3] != 0 {
+                mask_bits |= 1u32 << (at % stride).to_u32()
+                if mask_bits == need { return true }
+            }
+            at += 1
+        }
+    } else if gram_len == 3 {
+        while at + 3 <= reach {
+            if m[at] != 0 && m[at + 1] != 0 && m[at + 2] != 0 {
+                mask_bits |= 1u32 << (at % stride).to_u32()
+                if mask_bits == need { return true }
+            }
+            at += 1
+        }
+    } else {
+        while at + 2 <= reach {
+            if m[at] != 0 && m[at + 1] != 0 {
+                mask_bits |= 1u32 << (at % stride).to_u32()
+                if mask_bits == need { return true }
+            }
+            at += 1
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn build_scan_index(active: [u64], queries: [ScanQuery], allow_2gram: bool) -> GramIndex {
+    let candidates: [(u64, u64); 6] = [(4, 8), (4, 4), (3, 3), (3, 2), (3, 1), (2, 1)]
+    let limit_c: u64 = if allow_2gram { 6 } else { 5 }
+    let chosen_g: u64 = if allow_2gram { 2 } else { 3 }
+    let chosen_s: u64 = 1
+    // Only pick a zero-fallback tier when stride >= 3 so 1-2 short patterns never force stride 1 on the whole batch.
+    let found_exact = for ci in 0..3u64 {
+        let c = candidates[ci]
+        let ok = for idx in active {
+            if !qualifies(queries[idx].sig.pattern(), c.0, c.1) { break false }
+        } else { true }
+        if ok {
+            chosen_g = c.0
+            chosen_s = c.1
+            break true
+        }
+    } else { false }
+    if !found_exact {
+        let max_miss = std.num.max(2, active.len() / 16)
+        for ci in 0..limit_c {
+            let c = candidates[ci]
+            let miss: u64 = 0
+            for idx in active {
+                if !qualifies(queries[idx].sig.pattern(), c.0, c.1) {
+                    miss += 1
+                    if miss > max_miss { break }
+                }
+            }
+            if miss <= max_miss && active.len() - miss >= 2 {
+                chosen_g = c.0
+                chosen_s = c.1
+                break
+            }
+        }
+    }
+
+    let raw: Vec<GramEntry> = Vec.with_capacity(active.len() * chosen_s)
+    let fallback: Vec<u64> = []
+    let max_off: u64 = 0
+    let gs: [u32; 8] = [0; 8]
+    let offs: [u16; 8] = [0; 8]
+    for idx in active {
+        if pick_residue_grams(queries[idx].sig.pattern(), chosen_g, chosen_s, mut gs, mut offs) {
+            for r in 0..chosen_s {
+                let o = offs[r].to_u64()
+                if o > max_off { max_off = o }
+                raw.push(GramEntry { gram: gs[r], idx: idx.to_u32(), off: offs[r] })
+            }
+        } else {
+            fallback.push(idx)
+        }
+    }
+    finish_gram_index(chosen_g, chosen_s, max_off, move raw, move fallback)
+}
+
+@overflow(wrap)
+priv fn finish_gram_index(chosen_g: u64, chosen_s: u64, max_off: u64, move raw: Vec<GramEntry>, move fallback: Vec<u64>) -> GramIndex {
+    let m = raw.len()
+    let bits_pow: u64 = 15
+    while bits_pow < 20 && (1u64 << bits_pow) < m * 64 { bits_pow += 1 }
+    let bit_shift = (32 - bits_pow).to_u32()
+    let bitset = Vec.filled(1u64 << (bits_pow - 6), 0u64)
+
+    let bucket_pow: u64 = 6
+    while bucket_pow < 19 && (1u64 << bucket_pow) < m * 2 { bucket_pow += 1 }
+    let bucket_shift = (32 - bucket_pow).to_u32()
+    let num_buckets = 1u64 << bucket_pow
+    let counts = Vec.filled(num_buckets, 0u32)
+
+    for e in raw {
+        let bh = (e.gram.wrapping_mul(GRAM_HASH_MUL) >> bit_shift).to_u64()
+        bitset[bh >> 6] |= 1u64 << (bh & 63)
+        let bk = (e.gram.wrapping_mul(GRAM_HASH_MUL) >> bucket_shift).to_u64()
+        counts[bk] += 1
+    }
+
+    let offsets = Vec.filled(num_buckets + 1, 0u32)
+    let sum: u32 = 0
+    for b in 0..num_buckets {
+        offsets[b] = sum
+        sum += counts[b]
+    }
+    offsets[num_buckets] = sum
+
+    let cursor = offsets.clone()
+    let entries = Vec.filled(m, GramEntry { gram: 0, idx: 0, off: 0 })
+    for e in raw {
+        let bk = (e.gram.wrapping_mul(GRAM_HASH_MUL) >> bucket_shift).to_u64()
+        let pos = cursor[bk].to_u64()
+        cursor[bk] += 1
+        entries[pos] = e
+    }
+    GramIndex { gram_len: chosen_g, stride: chosen_s, max_off, bit_shift, bucket_shift, bitset, offsets, entries, fallback }
+}
+
+/// Scans `d` for positions `at` (multiples of `idx.stride`) whose start `pos = at - off` lies in `[lo, hi)`.
+@overflow(wrap)
+priv fn GramIndex.scan_region(idx: GramIndex, d: [u8], lo: u64, hi: u64, on_entry: (u64, u64) -> ()) {
+    if idx.entries.is_empty() || lo >= hi { return }
+    let g = idx.gram_len
+    if d.len() < g { return }
+    let stride = idx.stride
+    let max_at = std.num.min(hi + idx.max_off, d.len() - g + 1)
+    // First multiple of `stride` at or above `lo`.
+    let rem = lo % stride
+    let at = if rem == 0 { lo } else { lo + (stride - rem) }
+    let bits: [u64] = idx.bitset
+    let offsets: [u32] = idx.offsets
+    let entries: [GramEntry] = idx.entries
+    let bshift = idx.bit_shift
+    let kshift = idx.bucket_shift
+    let step4 = stride * 4
+
+    if g == 4 {
+        while at + step4 <= max_at {
+            let w0 = d.load_u32_le(at)
+            let w1 = d.load_u32_le(at + stride)
+            let w2 = d.load_u32_le(at + stride * 2)
+            let w3 = d.load_u32_le(at + stride * 3)
+            let h0 = (w0.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h1 = (w1.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h2 = (w2.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h3 = (w3.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let b0 = (bits[h0 >> 6] >> (h0 & 63)) & 1
+            let b1 = (bits[h1 >> 6] >> (h1 & 63)) & 1
+            let b2 = (bits[h2 >> 6] >> (h2 & 63)) & 1
+            let b3 = (bits[h3 >> 6] >> (h3 & 63)) & 1
+            if (b0 | b1 | b2 | b3) != 0 {
+                if b0 != 0 { dispatch_gram(offsets, entries, kshift, w0, at, lo, hi, on_entry) }
+                if b1 != 0 { dispatch_gram(offsets, entries, kshift, w1, at + stride, lo, hi, on_entry) }
+                if b2 != 0 { dispatch_gram(offsets, entries, kshift, w2, at + stride * 2, lo, hi, on_entry) }
+                if b3 != 0 { dispatch_gram(offsets, entries, kshift, w3, at + stride * 3, lo, hi, on_entry) }
+            }
+            at += step4
+        }
+        while at < max_at {
+            let w = d.load_u32_le(at)
+            let h = (w.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            if (bits[h >> 6] >> (h & 63)) & 1 != 0 { dispatch_gram(offsets, entries, kshift, w, at, lo, hi, on_entry) }
+            at += stride
+        }
+    } else if g == 3 {
+        let safe4 = if d.len() >= 4 { std.num.min(max_at, d.len() - 3) } else { 0 }
+        while at + step4 <= safe4 {
+            let w0 = d.load_u32_le(at) & 0xFF_FFFF
+            let w1 = d.load_u32_le(at + stride) & 0xFF_FFFF
+            let w2 = d.load_u32_le(at + stride * 2) & 0xFF_FFFF
+            let w3 = d.load_u32_le(at + stride * 3) & 0xFF_FFFF
+            let h0 = (w0.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h1 = (w1.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h2 = (w2.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h3 = (w3.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let b0 = (bits[h0 >> 6] >> (h0 & 63)) & 1
+            let b1 = (bits[h1 >> 6] >> (h1 & 63)) & 1
+            let b2 = (bits[h2 >> 6] >> (h2 & 63)) & 1
+            let b3 = (bits[h3 >> 6] >> (h3 & 63)) & 1
+            if (b0 | b1 | b2 | b3) != 0 {
+                if b0 != 0 { dispatch_gram(offsets, entries, kshift, w0, at, lo, hi, on_entry) }
+                if b1 != 0 { dispatch_gram(offsets, entries, kshift, w1, at + stride, lo, hi, on_entry) }
+                if b2 != 0 { dispatch_gram(offsets, entries, kshift, w2, at + stride * 2, lo, hi, on_entry) }
+                if b3 != 0 { dispatch_gram(offsets, entries, kshift, w3, at + stride * 3, lo, hi, on_entry) }
+            }
+            at += step4
+        }
+        while at < max_at {
+            let w = if at + 4 <= d.len() {
+                d.load_u32_le(at) & 0xFF_FFFF
+            } else {
+                d[at].to_u32() | (d[at + 1].to_u32() << 8) | (d[at + 2].to_u32() << 16)
+            }
+            let h = (w.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            if (bits[h >> 6] >> (h & 63)) & 1 != 0 { dispatch_gram(offsets, entries, kshift, w, at, lo, hi, on_entry) }
+            at += stride
+        }
+    } else {
+        let safe2 = if d.len() >= 2 { std.num.min(max_at, d.len() - 1) } else { 0 }
+        while at + step4 <= safe2 {
+            let w0 = d.load_u16_le(at).to_u32()
+            let w1 = d.load_u16_le(at + stride).to_u32()
+            let w2 = d.load_u16_le(at + stride * 2).to_u32()
+            let w3 = d.load_u16_le(at + stride * 3).to_u32()
+            let h0 = (w0.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h1 = (w1.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h2 = (w2.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let h3 = (w3.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            let b0 = (bits[h0 >> 6] >> (h0 & 63)) & 1
+            let b1 = (bits[h1 >> 6] >> (h1 & 63)) & 1
+            let b2 = (bits[h2 >> 6] >> (h2 & 63)) & 1
+            let b3 = (bits[h3 >> 6] >> (h3 & 63)) & 1
+            if (b0 | b1 | b2 | b3) != 0 {
+                if b0 != 0 { dispatch_gram(offsets, entries, kshift, w0, at, lo, hi, on_entry) }
+                if b1 != 0 { dispatch_gram(offsets, entries, kshift, w1, at + stride, lo, hi, on_entry) }
+                if b2 != 0 { dispatch_gram(offsets, entries, kshift, w2, at + stride * 2, lo, hi, on_entry) }
+                if b3 != 0 { dispatch_gram(offsets, entries, kshift, w3, at + stride * 3, lo, hi, on_entry) }
+            }
+            at += step4
+        }
+        while at < max_at {
+            let w = d.load_u16_le(at).to_u32()
+            let h = (w.wrapping_mul(GRAM_HASH_MUL) >> bshift).to_u64()
+            if (bits[h >> 6] >> (h & 63)) & 1 != 0 { dispatch_gram(offsets, entries, kshift, w, at, lo, hi, on_entry) }
+            at += stride
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn dispatch_gram(
+    offsets: [u32], entries: [GramEntry], kshift: u32, w: u32, at: u64, lo: u64, hi: u64, on_entry: (u64, u64) -> (),
+) {
+    let bk = (w.wrapping_mul(GRAM_HASH_MUL) >> kshift).to_u64()
+    let k = offsets[bk].to_u64()
+    let stop = offsets[bk + 1].to_u64()
+    while k < stop {
+        let e = entries[k]
+        if e.gram == w {
+            let off = e.off.to_u64()
+            if at >= off {
+                let pos = at - off
+                if pos >= lo && pos < hi { on_entry(e.idx.to_u64(), pos) }
+            }
+        }
+        k += 1
+    }
+}
+
+priv fn Engine.region_spans(e: Engine) -> Vec<RegSpan> needs { std.tasks.Tasks } {
+    let step = e.balanced_span()
+    let spans: Vec<RegSpan> = []
+    for ri in 0..e.regions.len() {
+        let len = e.regions[ri].data.len()
+        let lo: u64 = 0
+        while lo < len {
+            let hi = std.num.min(lo + step, len)
+            spans.push(RegSpan { reg: ri, lo, hi })
+            lo = hi
+        }
+    }
+    spans
+}
+
+/// Answers a batch of `scan` queries in a single parallel strided pass over the binary, preserving
+/// exact address order and `limit` semantics.
+pub fn Engine.batch_scan(e: Engine, queries: Vec<ScanQuery>) -> Vec<Found> needs { std.tasks.Tasks } {
+    let n = queries.len()
+    let results: Vec<Found> = [Found {} for _ in 0..n]
+    if n == 0 { return results }
+    if n == 1 || e.filter is .Some(_) {
+        return std.tasks.par_map_dynamic([i for i in 0..n], 1) { i =>
+            let q = queries[i]
+            e.scan(q.sig.pattern(), q.limit, q.collect)
+        }
+    }
+
+    let active: Vec<u64> = [i for i in 0..n if !queries[i].sig.bytes.is_empty()]
+    if active.is_empty() { return results }
+    let wants: Vec<u64> = [if q.limit == 0 { std.u64.MAX } else { q.limit.saturating_add(1) } for q in queries]
+    let counts: Vec<u64> = Vec.filled(n, 0)
+    let raw_hits: Vec<Vec<u64>> = [[] for _ in 0..n]
+    let spans = e.region_spans()
+
+    // Fuse the primary strided GramIndex with any short fallback patterns in ONE single L2-tiled
+    // pass over the binary so every byte is read from DRAM only once.
+    let idx = build_scan_index(active, queries, false)
+    let fb_anchors: Vec<Option<(u64, u64)>> = [pick_anchors(queries[i].sig.pattern()) for i in idx.fallback]
+    let fb_list: [u64] = idx.fallback
+    let batch = std.num.max(std.tasks.Tasks.width(), 1)
+    let first: u64 = 0
+    while first < spans.len() {
+        let part = spans[first..std.num.min(first + batch, spans.len())]
+        first += batch
+        let remaining: Vec<u64> = [wants[i].saturating_sub(counts[i]) for i in 0..n]
+        let found = std.tasks.par_map_dynamic(part, 1) { sp =>
+            let r = e.regions[sp.reg]
+            let local_cnt: Vec<u64> = Vec.filled(n, 0)
+            let local_hits: Vec<(u32, u64)> = []
+            if !idx.entries.is_empty() {
+                idx.scan_region(r.data, sp.lo, sp.hi) { qi, pos =>
+                    let cap = remaining[qi].saturating_add(idx.max_off)
+                    if local_cnt[qi] >= cap { return }
+                    let p = queries[qi].sig.pattern()
+                    let plen = p.bytes.len()
+                    if pos + plen <= r.data.len() && p.match_len(r.data[pos..]) == plen {
+                        local_cnt[qi] += 1
+                        if queries[qi].collect { local_hits.push((qi.to_u32(), r.base + pos)) }
+                    }
+                }
+            }
+            // Scan the tiny fallback list on the exact same L2-hot span with SIMD `each_pair`.
+            for fi in 0..fb_list.len() {
+                let qi = fb_list[fi]
+                let rem_q = remaining[qi]
+                if rem_q == 0 { continue }
+                let p = queries[qi].sig.pattern()
+                let plen = p.bytes.len()
+                let hi = std.num.min(sp.hi, (r.data.len() + 1).saturating_sub(plen))
+                if sp.lo >= hi { continue }
+                let cnt: u64 = 0
+                let collect = queries[qi].collect
+                if fb_anchors[fi] is .Some(a) {
+                    if a.0 == a.1 {
+                        let _ = each_byte(r.data[sp.lo + a.0..hi + a.0], p.bytes[a.0]) { off =>
+                            let pos = sp.lo + off
+                            if p.match_len(r.data[pos..]) == plen {
+                                cnt += 1
+                                if collect { local_hits.push((qi.to_u32(), r.base + pos)) }
+                                cnt < rem_q
+                            } else { true }
+                        }
+                    } else {
+                        let _ = each_pair(r.data[sp.lo + a.0..hi + a.0], p.bytes[a.0], r.data[sp.lo + a.1..hi + a.1], p.bytes[a.1]) { off =>
+                            let pos = sp.lo + off
+                            if p.match_len(r.data[pos..]) == plen {
+                                cnt += 1
+                                if collect { local_hits.push((qi.to_u32(), r.base + pos)) }
+                                cnt < rem_q
+                            } else { true }
+                        }
+                    }
+                } else {
+                    let pos = sp.lo
+                    while pos < hi && cnt < rem_q {
+                        cnt += 1
+                        if collect { local_hits.push((qi.to_u32(), r.base + pos)) }
+                        pos += 1
+                    }
+                }
+                local_cnt[qi] = cnt
+            }
+            (local_cnt, local_hits)
+        }
+        for f in found {
+            for i in 0..n { counts[i] = counts[i].saturating_add(f.0[i]) }
+            for h in f.1 { raw_hits[h.0.to_u64()].push(h.1) }
+        }
+    }
+
+    // Handle zero tails and finalize all queries.
+    for i in active {
+        let q = queries[i]
+        let p = q.sig.pattern()
+        if counts[i] < wants[i] {
+            let zeros = true
+            for k in 0..p.bytes.len() { zeros = zeros && p.bytes[k] & p.mask[k] == 0 }
+            for r in e.regions {
+                if r.zero_tail == 0 { continue }
+                for back in 1..std.num.min(p.bytes.len(), r.data.len() + 1) {
+                    let offset = r.data.len() - back
+                    if r.match_len(offset, p) < p.bytes.len() { continue }
+                    counts[i] += 1
+                    if q.collect { raw_hits[i].push(r.base + offset) }
+                }
+                if zeros && r.zero_tail >= p.bytes.len() { counts[i] = counts[i].saturating_add(r.zero_tail - p.bytes.len() + 1) }
+            }
+        }
+        if raw_hits[i].len() > 1 { raw_hits[i].sort() }
+        let truncated = counts[i] >= wants[i]
+        let count = if truncated { q.limit } else { counts[i] }
+        if truncated { raw_hits[i].truncate(q.limit) }
+        results[i] = Found { count, hits: [e.locate(pos) for pos in raw_hits[i]], truncated }
+    }
+    results
+}
+
+
 
 /// Finds the first `limit` matches (0 = all) in address order. The count stops at `limit` too.
 pub fn Engine.scan(e: Engine, p: Pattern, limit: u64, collect: bool) -> Found needs { std.tasks.Tasks } {
@@ -449,7 +1342,7 @@ priv fn Engine.scan_part(e: Engine, p: Pattern, from: u64, want: u64, collect: b
 /// Rough commonness of byte values in x86 code, to anchor the scan on bytes that rarely occur.
 const BYTE_WEIGHT: [u16; 256] = byte_weights()
 
-const COMMON: [(u8, u16); 56] = [
+const COMMON: [(u8, u16); 60] = [
     (0x00, 10000), (0xFF, 6000), (0x48, 5500), (0xCC, 5000), (0x8B, 3500), (0x89, 3400), (0x24, 3000), (0x4C, 2800),
     (0x90, 2700), (0x49, 2500), (0x41, 2400), (0x83, 2300), (0x0F, 2200), (0xE8, 2100), (0x01, 2000), (0x08, 1900),
     (0xC0, 1800), (0x44, 1750), (0x45, 1700), (0x85, 1650), (0x10, 1600), (0x74, 1550), (0x75, 1500), (0x20, 1450),
@@ -457,6 +1350,7 @@ const COMMON: [(u8, u16); 56] = [
     (0x18, 1000), (0x28, 950), (0x30, 900), (0x03, 880), (0xEC, 850), (0xC7, 820), (0xE9, 800), (0x80, 780),
     (0x0C, 760), (0xF8, 740), (0x50, 720), (0x55, 700), (0x57, 680), (0x56, 660), (0x53, 640), (0x5C, 620),
     (0x70, 600), (0x88, 580), (0xB8, 560), (0xB9, 540), (0xBA, 520), (0xC4, 500), (0xD0, 480), (0xD2, 460),
+    (0x81, 1400), (0x5B, 620), (0x5E, 600), (0x5F, 600),
 ]
 
 /// Least common code bytes from SigMakerEx's frequency tables.

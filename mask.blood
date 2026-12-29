@@ -6,6 +6,8 @@ pub struct Stream {
     pub sig: Sig
     /// Start of every instruction, then the end of the last one.
     pub starts: Vec<u64>
+    /// Prefix sum of wildcard bytes: `wc_prefix[i]` is the count of zeros in `sig.mask[..i]`.
+    pub wc_prefix: Vec<u32> = []
 }
 
 pub fn Stream.len(s: Stream) -> u64 { s.sig.bytes.len() }
@@ -27,8 +29,14 @@ pub struct Rank {
 
 pub const WORST: Rank = Rank { size: std.u64.MAX, wildcards: std.u64.MAX }
 
+@inline
 pub fn Stream.rank(s: Stream, from: u64, to: u64) -> Rank {
-    Rank { size: to - from, wildcards: wildcards(s.sig.mask[from..to]) }
+    let wc = if to < s.wc_prefix.len() {
+        (s.wc_prefix[to] - s.wc_prefix[from]).to_u64()
+    } else {
+        wildcards(s.sig.mask[from..to])
+    }
+    Rank { size: to - from, wildcards: wc }
 }
 
 /// Which ends a signature may stop at.
@@ -64,6 +72,33 @@ pub fn Ends.next(e: Ends, s: Stream, start: u64, at_least: u64) -> Option<u64> {
     .None
 }
 
+/// The largest allowed end for `start` that satisfies `cap` and `beat`, or `.None` if none exists.
+pub fn Ends.max_end(e: Ends, s: Stream, start: u64) -> Option<u64> {
+    let mask: [u8] = s.sig.mask
+    let need = std.num.max(e.floor, start.saturating_add(e.min_len))
+    let limit = std.num.min(std.num.min(e.cap, mask.len()), start.saturating_add(e.beat.size))
+    if limit < need { return .None }
+    let signal = std.num.min(e.min_len, 2)
+    let last = if e.bytewise { limit } else {
+        let p = s.starts.view_of().partition_point { o => o <= limit }
+        // An instruction ending past `limit` might trim back into `<= limit` after dropping trailing wildcards.
+        std.num.min(p, s.starts.len() - 1)
+    }
+    let first = if e.bytewise { need } else { s.starts.view_of().partition_point { o => o < need } }
+    let k = last
+    while k >= first {
+        let raw = if e.bytewise { k } else { s.starts[k] }
+        let end = start + concrete_end(mask[start..raw])
+        if end >= need && end <= limit && (!e.bytewise || end == raw) {
+            let rank = s.rank(start, end)
+            if rank.size - rank.wildcards >= signal && rank < e.beat { return .Some(end) }
+        }
+        if k == 0 { break }
+        k -= 1
+    }
+    .None
+}
+
 /// Decodes up to `max_bytes` from `va`. Decoding stops at the first undecodable instruction, which
 /// is an error if `exact` is set or if it is the very first one.
 pub fn Stream.decode(
@@ -76,6 +111,10 @@ pub fn Stream.decode(
     let mask: Vec<u8> = Vec.filled(code.len(), 0xFF)
     let starts: Vec<u64> = Vec.with_capacity(code.len() / 3 + 2)
     starts.push(0)
+    let check_relocs = !bin.reloc_blocks.is_empty() && va >= bin.image_base && {
+        let rva = va - bin.image_base
+        rva.saturating_add(code.len()) > bin.reloc_min_rva && rva < bin.reloc_max_rva
+    }
     let at: u64 = 0
     while at < code.len() {
         let i = x86.decode(bits, code, at, va.wrapping_add(at))
@@ -84,7 +123,7 @@ pub fn Stream.decode(
             let what = if i.status is .NoMoreBytes { "range ends inside the instruction" } else { "failed to decode instruction" }
             fail Fail { why: "$what at 0x${hex(va.wrapping_add(at))}" }
         }
-        let volatile = volatile_bytes(bin, funcs, bits, i, scope, mode)
+        let volatile = volatile_bytes(bin, funcs, bits, i, scope, mode, check_relocs)
         while volatile != 0 {
             let k = at + volatile.trailing_zeros().to_u64()
             bytes[k] = 0xCC
@@ -96,24 +135,32 @@ pub fn Stream.decode(
     }
     bytes.truncate(at)
     mask.truncate(at)
-    Stream { va, sig: Sig { bytes, mask }, starts }
+    let wc_prefix: Vec<u32> = Vec.with_capacity(at + 1)
+    wc_prefix.push(0)
+    let wsum: u32 = 0
+    for k in 0..at {
+        if mask[k] == 0 { wsum += 1 }
+        wc_prefix.push(wsum)
+    }
+    Stream { va, sig: Sig { bytes, mask }, starts, wc_prefix }
 }
 
 /// Bits of the bytes that an operand field covers.
+@inline
 priv fn field(at: u64, len: u64) -> u32 { ((1u32 << len.to_u32()) - 1) << at.to_u32() }
 
 /// Bit `k` is set if byte `k` of the instruction should become a wildcard.
 priv fn volatile_bytes(
-    bin: binary.Binary, funcs: Functions, bits: u32, i: x86.Insn, scope: Option<JumpScope>, mode: MaskMode,
+    bin: binary.Binary, funcs: Functions, bits: u32, i: x86.Insn, scope: Option<JumpScope>, mode: MaskMode, check_relocs: bool,
 ) -> u32 {
     if mode is .Off { return 0 }
     let disp = field(i.disp_at, i.disp_len)
     let imm = field(i.imm_at, i.imm_len) | field(i.imm2_at, i.imm2_len)
-    let out = bin.reloc_mask(i.ip, i.len).to_u32()
+    let out: u32 = if check_relocs { bin.reloc_mask(i.ip, i.len).to_u32() } else { 0 }
     match i.flow {
         .Call | .IndirectCall | .IndirectJump => { out |= disp | imm },
         .Cond | .Jump => {
-            let keep = !i.far && if scope is .Some(s) { funcs.keeps_jump(s, i.target, mode) } else { i.len == 2 }
+            let keep = !i.far && if scope is .Some(s) { funcs.keeps_jump(bin, s, i.target, mode) } else { i.len == 2 }
             if !keep { out |= disp | imm }
         },
         _ => {

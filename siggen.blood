@@ -6,6 +6,8 @@ pub struct Session {
     pub bin: view binary.Binary
     pub funcs: Functions
     pub engine: Engine
+    /// Target-agnostic branch index built lazily in persistent `serve` mode.
+    pub xrefs: Option<XrefIndex> = .None
 }
 
 @derive(Copy, Eq)
@@ -71,7 +73,7 @@ pub fn Generated.symbol(g: Generated, bin: binary.Binary) -> Option<view str> {
     if bin.symbol_at(g.target) is .Some(s) { .Some(s.name) } else { .None }
 }
 
-priv fn Session.decode(q: Session, va: u64, max_bytes: u64, scope: Option<JumpScope>, mode: MaskMode) -> Stream fails { Fail } {
+pub fn Session.decode(q: Session, va: u64, max_bytes: u64, scope: Option<JumpScope>, mode: MaskMode) -> Stream fails { Fail } {
     Stream.decode(q.bin, q.funcs, va, max_bytes, scope, mode, false)?
 }
 
@@ -80,29 +82,63 @@ priv fn Session.decode(q: Session, va: u64, max_bytes: u64, scope: Option<JumpSc
 priv fn Session.unique_at(q: Session, va: u64, limit: u64, scope: Option<JumpScope>, mode: MaskMode, wanted: Ends) -> (Stream, Option<u64>)
     needs { std.tasks.Tasks } fails { Fail }
 {
-    let window: u64 = 64
+    let cap_limit = if wanted.beat < WORST { std.num.min(limit, wanted.beat.size.saturating_add(15)) } else { limit }
+    let window: u64 = std.num.min(64, std.num.max(cap_limit, 16))
     let ends = wanted
     loop {
-        let s = q.decode(va, std.num.min(limit, window), scope, mode)?
+        let s = q.decode(va, std.num.min(cap_limit, window), scope, mode)?
         let end = q.engine.shortest_unique(s, 0, ends)
         // The longest instruction has 15 bytes, so a bigger gap means that decoding has stopped.
-        if end is .Some(_) || window >= limit || s.len() + 15 <= window { return (s, end) }
+        if end is .Some(_) || window >= cap_limit || s.len() + 15 <= window { return (s, end) }
         // Every end inside this window has been ruled out.
         ends.floor = std.num.max(ends.floor, s.len() + 1)
         window *= 8
     }
 }
 
-const TOO_SHORT: str = "function too short for minimum signature length"
+pub const TOO_SHORT: str = "function too short for minimum signature length"
 
-priv fn fall_back(func: Chunk, why: str) -> Direct { .NeedsXref { func, reason: "$why; fell back to xref" } }
+pub fn fall_back(func: Chunk, why: str) -> Direct { .NeedsXref { func, reason: "$why; fell back to xref" } }
+
+/// Returns the index in `s.starts` whose shortest valid window has the rarest concrete bytes, to
+/// tighten `best` immediately before scanning other starts.
+pub fn pick_minimal_seed(s: Stream, min_len: u64) -> Option<u64> {
+    let best_idx: Option<u64> = .None
+    let best_rank = WORST
+    let best_weight: u64 = std.u64.MAX
+    let ends = Ends { min_len }
+    for idx in 0..s.starts.len() {
+        let start = s.starts[idx]
+        let .Some(end) = ends.next(s, start, start) else { continue }
+        let r = s.rank(start, end)
+        if r.size > best_rank.size.saturating_add(4) { continue }
+        let w: u64 = 0
+        for k in start..end {
+            if s.sig.mask[k] != 0 { w += BYTE_WEIGHT[s.sig.bytes[k].to_u64()].to_u64() }
+        }
+        let avg = w / std.num.max(r.size - r.wildcards, 1)
+        if r < best_rank || (r == best_rank && avg < best_weight) {
+            best_rank = r
+            best_weight = avg
+            best_idx = .Some(idx)
+        }
+    }
+    best_idx
+}
+
+/// Checks whether `start` has an exact `(min_len, 0)` instruction-aligned candidate in `s`.
+@inline
+pub fn is_perfect_min(s: Stream, start: u64, min_len: u64) -> bool {
+    let .Some(end) = Ends { min_len }.next(s, start, start) else { return false }
+    end == start + min_len && s.rank(start, end).wildcards == 0
+}
 
 /// Tries to find a unique signature inside the function body.
 pub fn Session.direct(q: Session, target: u64, size: Option<u64>, o: FuncOptions) -> Direct needs { std.tasks.Tasks } fails { Fail } {
     let func = q.funcs.resolve(q.bin, target, size, o.max_func_bytes)?
     let len = std.num.min(func.size(), std.num.max(o.max_func_bytes, 16))
     let min_len = std.num.max(o.min_bytes, 1)
-    if q.engine.position_of(func.start) is .None {
+    let .Some(home) = q.engine.position_of(func.start) else {
         fail Fail { why: "function at 0x${hex(func.start)} is outside the configured --scope" }
     }
 
@@ -122,19 +158,58 @@ pub fn Session.direct(q: Session, target: u64, size: Option<u64>, o: FuncOptions
         }
         end = found
         s
-    } else {
-        let s = q.decode(func.start, len, .Some(func.scope()), o.mask_mode)?
-        // Nothing inside a duplicated body can be unique, so this check covers both criteria.
+    } else if o.criteria is .Minimal {
+        // Most functions have a unique (min_len, 0) signature near the entry; check the first 256 bytes
+        // before decoding a huge body.
+        let prefix_len = std.num.min(len, 256)
+        let first_s = q.decode(func.start, prefix_len, .Some(func.scope()), o.mask_mode)?
+        let perfect_starts: Vec<u64> = [st for st in first_s.starts if is_perfect_min(first_s, st, min_len)]
+        if q.engine.total >= 16 * 1024 * 1024 && perfect_starts.len() >= 4 {
+            // Check `(min_len, 0)` candidates in parallel waves so earliest-start tie-breaking stays exact.
+            let at: u64 = 0
+            while at < perfect_starts.len() {
+                let wave = perfect_starts[at..std.num.min(at + 8, perfect_starts.len())]
+                let hits = std.tasks.par_map_dynamic(wave, 1) { st =>
+                    !q.engine.has_collision(first_s.pattern(st, st + min_len), home + st)
+                }
+                for wi in 0..hits.len() {
+                    if hits[wi] {
+                        let st = wave[wi]
+                        return .Found(Generated {
+                            kind: .Function, sig: first_s.cut(st, st + min_len), va: func.start.wrapping_add(st), target,
+                            func: .Some(func), offset: st, criteria: .Some(.Minimal),
+                        })
+                    }
+                }
+                at += 8
+            }
+        } else {
+            for st in perfect_starts {
+                if !q.engine.has_collision(first_s.pattern(st, st + min_len), home + st) {
+                    return .Found(Generated {
+                        kind: .Function, sig: first_s.cut(st, st + min_len), va: func.start.wrapping_add(st), target,
+                        func: .Some(func), offset: st, criteria: .Some(.Minimal),
+                    })
+                }
+            }
+        }
+        let s = if prefix_len < len { q.decode(func.start, len, .Some(func.scope()), o.mask_mode)? } else { first_s }
         let full = concrete_end(s.sig.mask)
         let whole = Ends { min_len, bytewise: true, floor: full, cap: full }
         if whole.next(s, 0, 0) is .None { return fall_back(func, TOO_SHORT) }
-        end = q.engine.shortest_unique(s, 0, whole)
-        if end is .None { return fall_back(func, "function body is not unique") }
-        if o.criteria is .Minimal {
-            let .Some(best) = q.minimal(s, min_len) else { return fall_back(func, "no valid minimal signature found in function") }
-            start = best.0
-            end = .Some(best.1)
-        }
+        if q.engine.has_collision(s.pattern(0, full), home) { return fall_back(func, "function body is not unique") }
+        let checked_upto = first_s.len().saturating_sub(min_len - 1)
+        let .Some(best) = q.minimal(s, min_len, checked_upto) else { return fall_back(func, "no valid minimal signature found in function") }
+        start = best.0
+        end = .Some(best.1)
+        s
+    } else {
+        let s = q.decode(func.start, len, .Some(func.scope()), o.mask_mode)?
+        let full = concrete_end(s.sig.mask)
+        let whole = Ends { min_len, bytewise: true, floor: full, cap: full }
+        if whole.next(s, 0, 0) is .None { return fall_back(func, TOO_SHORT) }
+        if q.engine.has_collision(s.pattern(0, full), home) { return fall_back(func, "function body is not unique") }
+        end = .Some(full)
         s
     }
     .Found(Generated {
@@ -143,15 +218,81 @@ pub fn Session.direct(q: Session, target: u64, size: Option<u64>, o: FuncOptions
     })
 }
 
+@inline
+priv fn pack_min_key(size: u64, wc: u64, idx: u64) -> u64 { (size << 44) | (wc << 24) | idx }
+
 /// The instruction-aligned unique signature with the lowest rank, earliest start on ties.
-priv fn Session.minimal(q: Session, s: Stream, min_len: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
+/// `checked_perfect_upto` skips re-testing `(min_len, 0)` starts already proved colliding in the prefix.
+priv fn Session.minimal(q: Session, s: Stream, min_len: u64, checked_perfect_upto: u64) -> Option<(u64, u64)> needs { std.tasks.Tasks } {
     let best = WORST
     let found: Option<(u64, u64)> = .None
-    for start in s.starts {
-        let .Some(end) = q.engine.shortest_unique(s, start, Ends { min_len, beat: best }) else { continue }
+    let best_idx: u64 = std.u64.MAX
+    // Probe one strong start first to tighten `best` and prune almost all remaining starts.
+    if pick_minimal_seed(s, min_len) is .Some(seed_idx) {
+        let st = s.starts[seed_idx]
+        if q.engine.shortest_unique(s, st, Ends { min_len }) is .Some(e) {
+            best = s.rank(st, e)
+            found = .Some((st, e))
+            best_idx = seed_idx
+        }
+    }
+    let n_starts = s.starts.len()
+    let perfect = Rank { size: min_len, wildcards: 0 }
+
+    // Large functions parallelize instruction starts across workers with a single packed atomic bound,
+    // preventing a single huge function from becoming a straggler while preserving exact tie-breaking.
+    if q.engine.total >= 16 * 1024 * 1024 && n_starts >= 8 && s.len() < (1u64 << 20) && n_starts < (1u64 << 24) {
+        let init_key = if found is .Some(_) { pack_min_key(best.size, best.wildcards, best_idx) } else { std.u64.MAX }
+        let best_atom: Atomic<u64> = Atomic.new(init_key)
+        let idxs = [idx for idx in 0..n_starts if idx != best_idx]
+        let _ = std.tasks.par_map_dynamic(idxs, 4) { idx =>
+            let cur = best_atom.load(.Relaxed)
+            let beat = if cur == std.u64.MAX {
+                WORST
+            } else {
+                let csize = cur >> 44
+                let cwc = (cur >> 24) & 0xF_FFFF
+                let cidx = cur & 0xFF_FFFF
+                if csize == min_len && cwc == 0 && idx > cidx { return 0u8 }
+                if idx < cidx { Rank { size: csize, wildcards: cwc + 1 } } else { Rank { size: csize, wildcards: cwc } }
+            }
+            let start = s.starts[idx]
+            if start < checked_perfect_upto && beat == (Rank { size: min_len, wildcards: 1 }) { return 0u8 }
+            let .Some(end) = q.engine.shortest_unique(s, start, Ends { min_len, beat }) else { return 0u8 }
+            let r = s.rank(start, end)
+            let key = pack_min_key(r.size, r.wildcards, idx)
+            let seen = best_atom.load(.Relaxed)
+            while key < seen {
+                let (now, ok) = best_atom.compare_exchange(seen, key, .Relaxed, .Relaxed)
+                if ok { break }
+                seen = now
+            }
+            0u8
+        }
+        let final_key = best_atom.into_inner()
+        if final_key == std.u64.MAX { return .None }
+        let wsize = final_key >> 44
+        let widx = final_key & 0xFF_FFFF
+        let wstart = s.starts[widx]
+        return .Some((wstart, wstart + wsize))
+    }
+
+    for idx in 0..n_starts {
+        if idx == best_idx { continue }
+        if best == perfect && idx > best_idx { break }
+        let start = s.starts[idx]
+        // Earlier starts win ties against a later seed (`rank <= best`).
+        let beat = if idx < best_idx && best.wildcards < std.u64.MAX {
+            Rank { size: best.size, wildcards: best.wildcards + 1 }
+        } else {
+            best
+        }
+        if start < checked_perfect_upto && beat == (Rank { size: min_len, wildcards: 1 }) { continue }
+        let .Some(end) = q.engine.shortest_unique(s, start, Ends { min_len, beat }) else { continue }
         best = s.rank(start, end)
         found = .Some((start, end))
-        if best == (Rank { size: min_len, wildcards: 0 }) { break }
+        best_idx = idx
+        if best == perfect { break }
     }
     found
 }
@@ -166,18 +307,69 @@ pub fn Session.xref(q: Session, lookup: u64, refs: [RawXref], o: XrefOptions) ->
     let checked: Vec<Xref> = []
 
     // Forward-only signatures starting right at the reference, like SigMakerEx.
-    for raw in refs {
-        if raw.kind > o.max_kind { continue }
+    // Hot targets with many callers run in parallel waves, replaying results in exact order so
+    // `refs_checked` and the early-stop point stay identical to a sequential walk.
+    let cursor: u64 = 0
+    let wave_sz: u64 = 1
+    while cursor < refs.len() {
         if o.max_refs > 0 && checked.len() == o.max_refs { break }
-        let .Some(x) = raw.verify(q.bin, q.funcs) else { continue }
-        checked.push(x.clone())
-        let limit = q.extent(x.from, known, unknown)
-        let (s, end) = q.unique_at(x.from, limit, q.funcs.scope_at(x.from), o.mask_mode, Ends { min_len, beat: best }) catch { Fail { .. } => continue }
-        let .Some(end) = end else { continue }
-        best = s.rank(0, end)
-        found = .Some(Generated { kind: .Xref, sig: s.cut(0, end), va: x.from, target: lookup, xref: .Some(XrefMeta { from: x, lead: 0, checked: 0 }) })
-        // SigMakerEx's "good enough" threshold.
-        if best.size <= min_len.saturating_add(5) && best.wildcards <= 4 { break }
+        let want = if o.max_refs > 0 { std.num.min(wave_sz, o.max_refs - checked.len()) } else { wave_sz }
+        if want <= 1 || refs.len() - cursor <= 2 {
+            let raw = refs[cursor]
+            cursor += 1
+            if raw.kind > o.max_kind { continue }
+            let .Some(x) = raw.verify(q.bin, q.funcs) else { continue }
+            checked.push(x.clone())
+            let limit = q.extent(x.from, known, unknown)
+            let (s, end) = q.unique_at(x.from, limit, q.funcs.scope_at_in(q.bin, x.from), o.mask_mode, Ends { min_len, beat: best }) catch { Fail { .. } => {
+                wave_sz = 8
+                continue
+            } }
+            if end is .Some(end) {
+                best = s.rank(0, end)
+                found = .Some(Generated { kind: .Xref, sig: s.cut(0, end), va: x.from, target: lookup, xref: .Some(XrefMeta { from: x, lead: 0, checked: 0 }) })
+                if best.size <= min_len.saturating_add(5) && best.wildcards <= 4 { break }
+            }
+            wave_sz = 8
+            continue
+        }
+        let batch: Vec<RawXref> = Vec.with_capacity(want)
+        while cursor < refs.len() && batch.len() < want {
+            let raw = refs[cursor]
+            cursor += 1
+            if raw.kind <= o.max_kind { batch.push(raw) }
+        }
+        if batch.is_empty() { break }
+        let cur_best = best
+        let res = std.tasks.par_map_dynamic(batch, 1) { raw =>
+            let .Some(x) = raw.verify(q.bin, q.funcs) else { return Option.None }
+            let limit = q.extent(x.from, known, unknown)
+            let got: Option<(Rank, Sig)> = try {
+                let (s, end) = q.unique_at(x.from, limit, q.funcs.scope_at_in(q.bin, x.from), o.mask_mode, Ends { min_len, beat: cur_best })?
+                if end is .Some(e) { .Some((s.rank(0, e), s.cut(0, e))) } else { .None }
+            } catch { Fail { .. } => .None }
+            Option.Some((x, got))
+        }
+        let hit_good = false
+        for item in move res {
+            let .Some(pair) = move item else { continue }
+            if o.max_refs > 0 && checked.len() == o.max_refs { break }
+            let (x, got) = move pair
+            checked.push(x.clone())
+            if got is .Some(cand) {
+                let (r, sig) = move cand
+                if r < best {
+                    best = r
+                    found = .Some(Generated { kind: .Xref, sig, va: x.from, target: lookup, xref: .Some(XrefMeta { from: x, lead: 0, checked: 0 }) })
+                    if best.size <= min_len.saturating_add(5) && best.wildcards <= 4 {
+                        hit_good = true
+                        break
+                    }
+                }
+            }
+        }
+        if hit_good { break }
+        wave_sz = std.num.min(wave_sz * 2, 16)
     }
 
     // Otherwise lead in with up to 8 instructions from the same chunk.
@@ -186,7 +378,7 @@ pub fn Session.xref(q: Session, lookup: u64, refs: [RawXref], o: XrefOptions) ->
             let .Some(c) = x.chunk else { continue }
             let lead = x.from - c.start
             if lead == 0 || lead > known { continue }
-            let s = q.decode(c.start, std.num.min(c.end - c.start, lead + unknown), q.funcs.scope_at(c.start), o.mask_mode) catch { Fail { .. } => continue }
+            let s = q.decode(c.start, std.num.min(c.end - c.start, lead + unknown), q.funcs.scope_at_in(q.bin, c.start), o.mask_mode) catch { Fail { .. } => continue }
             if !has(s.starts, lead) { continue }
             let at = count_up_to(s.starts, lead) - 1
             for back in 1..=std.num.min(at, 8) {
@@ -219,11 +411,11 @@ pub fn Session.address(q: Session, va: u64, min_bytes: u64, max_bytes: u64, mode
 {
     if q.engine.position_of(va) is .None { fail Fail { why: "address 0x${hex(va)} is outside any scanned initialized section" } }
     let limit = if max_bytes == 0 { q.extent(va, std.u64.MAX, 4096) } else { q.extent(va, max_bytes, max_bytes) }
-    let (s, end) = q.unique_at(va, limit, q.funcs.scope_at(va), mode, Ends { min_len: std.num.max(min_bytes, 1) })?
+    let (s, end) = q.unique_at(va, limit, q.funcs.scope_at_in(q.bin, va), mode, Ends { min_len: std.num.max(min_bytes, 1) })?
     let .Some(end) = end else {
         fail Fail { why: "failed to find a unique signature at 0x${hex(va)} (decoded ${s.len()} bytes)" }
     }
-    let func = q.funcs.at(va)
+    let func = q.funcs.at_in(q.bin, va)
     Generated { kind: .Address, sig: s.cut(0, end), va, target: va, func, offset: offset_in(func, va) }
 }
 
@@ -241,21 +433,21 @@ pub fn Session.range(q: Session, from: u64, to: u64, o: RangeOptions) -> Generat
         // Exact bytes need no decoding, so this also works on data.
         Sig { bytes: code[..len].to_vec(), mask: Vec.filled(len, 0xFF) }
     } else {
-        Stream.decode(q.bin, q.funcs, from, len, q.funcs.scope_at(from), o.mask_mode, true)?.sig
+        Stream.decode(q.bin, q.funcs, from, len, q.funcs.scope_at_in(q.bin, from), o.mask_mode, true)?.sig
     }
     if o.trim { sig.trim() }
     if sig.bytes.is_empty() { fail Fail { why: "$name produced an empty signature" } }
     let matches: Option<u64> = if o.check_unique { .Some(q.engine.scan(sig.pattern(), 0, false).count) } else { .None }
-    let func = q.funcs.at(from)
+    let func = q.funcs.at_in(q.bin, from)
     Generated { kind: .Range, sig, va: from, target: from, func, offset: offset_in(func, from), matches }
 }
 
-priv fn offset_in(func: Option<Chunk>, va: u64) -> u64 { if func is .Some(f) { va.saturating_sub(f.start) } else { 0 } }
+pub fn offset_in(func: Option<Chunk>, va: u64) -> u64 { if func is .Some(f) { va.saturating_sub(f.start) } else { 0 } }
 
 /// How far linear decoding from `va` may run: to the end of its chunk, or up to the next known
 /// function when `va` isn't covered by any metadata.
-priv fn Session.extent(q: Session, va: u64, max_known: u64, max_unknown: u64) -> u64 {
-    if q.funcs.chunk_at(va) is .Some(c) { return std.num.min(c.end - va, max_known) }
-    let gap = if q.funcs.next_start(va) is .Some(next) { next - va } else { std.u64.MAX }
+pub fn Session.extent(q: Session, va: u64, max_known: u64, max_unknown: u64) -> u64 {
+    if q.funcs.chunk_at_in(q.bin, va) is .Some(c) { return std.num.min(c.end - va, max_known) }
+    let gap = if q.funcs.next_start_in(q.bin, va) is .Some(next) { next - va } else { std.u64.MAX }
     std.num.min(gap, max_unknown)
 }
