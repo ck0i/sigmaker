@@ -2,7 +2,7 @@
 
 Fast, standalone, agent-friendly CLI signature generator for binaries, based on [SigMakerEx](https://github.com/kweatherman/sigmakerex) by Kevin Weatherman.
 
-Written in [Blood](https://github.com/anomalyco/blood). `sigmaker.exe` is a single 1.4 MB Windows x64 executable that needs neither IDA Pro nor the MSVC runtime DLLs.
+Written in [Blood](https://github.com/anomalyco/blood). `sigmaker.exe` is a single 1.5 MB Windows x64 executable that needs neither IDA Pro nor the MSVC runtime DLLs.
 
 ## Features
 
@@ -30,27 +30,29 @@ Written in [Blood](https://github.com/anomalyco/blood). `sigmaker.exe` is a sing
 
 ## Performance
 
-- **Single-pass search**: every collision tells how many bytes it shares with the target, so the candidate jumps straight past it and positions already walked are never revisited. The same routine answers `entry`, `minimal`, `addr` and `xref`, pruned by the best `(size, wildcards)` so far, and functions are only decoded as far as the search gets.
-- **Block filter** (`--index auto|on|off`): a Bloom-style table of 3-byte grams per 1 KB block, half a byte per input byte, built in parallel. It skips blocks that can't match, the rest go through a SIMD scan anchored on the pattern's two rarest bytes.
-- **Xrefs**: one SIMD pass over executable sections for all targets of a batch, with instruction boundaries verified lazily.
-- Files are memory-mapped, not copied.
+- **Single-pass search**: every collision tells how many bytes it shares with the target, so the candidate jumps straight past it and positions already walked are never revisited. The same routine answers `entry`, `minimal`, `addr` and `xref`, pruned by the best `(size, wildcards)` so far (checking upper bounds first, with an early zero-wildcard pass for `minimal`), and functions are only decoded as far as the search gets.
+- **Block filter & multi-pattern scan** (`--index auto|on|off`): a Bloom-style table of 3-byte grams per 1 KB block (2 KB for large one-shot runs, 0.25–0.5 bytes per input byte), built in parallel. It skips blocks that can't match; the rest go through a SIMD scan anchored on the pattern's rarest bytes. One-shot multi-pattern `scan` batches fuse into a single strided pass without building the block filter.
+- **Xrefs**: one SIMD pass over executable sections for all targets of a batch, with instruction boundaries verified lazily. `serve` mode builds a persistent xref index on first use so repeated xref queries don't rescan `.text`.
+- **Lazy loading**: files are memory-mapped, not copied. PE `.reloc` page blocks and clean `.pdata` tables are queried lazily rather than expanding all relocations and function chunks up front.
 
 Measured on Windows 11 (Intel Core i9-13900K, `build.ps1`'s default build, `--scope all`, warm OS page cache, medians):
 
 | Binary | Size | Workload | Total (internal) | Query only |
 |---|---:|---|---:|---:|
-| `ntdll.dll` (PE64) | 2.46 MB | All 1,924 exports (`entry`) | 5.0 ms | 3.0 ms |
-| `ntdll.dll` (PE64) | 2.46 MB | All 1,924 exports (`minimal`) | 6.7 ms | 4.8 ms |
-| `SysWOW64\ntdll.dll` (PE32) | 1.78 MB | All 1,940 exports (`entry`) | 4.4 ms | 2.5 ms |
-| `ntoskrnl.exe` (PE64) | 12.54 MB | 100 funcs (`entry`) | 6.9 ms | 2.3 ms |
-| `ntoskrnl.exe` (PE64) | 12.54 MB | 500 funcs (`minimal`) | 12.9 ms | 8.3 ms |
-| `ntoskrnl.exe` (PE64) | 12.54 MB | 1,000 funcs (`entry`) | 8.3 ms | 3.6 ms |
-| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 1 func (`entry`, unindexed) | 18.1 ms | 11.0 ms |
-| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 100 funcs (`entry`, indexed) | 27.0 ms | 5.9 ms |
-| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 1,000 funcs (`entry`, indexed) | 39.3 ms | 16.9 ms |
-| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 100 funcs (`minimal`) | 32.1 ms | 11.0 ms |
-| `clang.exe` (`serve` mode) | 104.47 MB | 100 funcs (pre-indexed) | — | 5.6 ms |
-| `clang.exe` (`serve` mode) | 104.47 MB | 1,000 funcs (pre-indexed) | — | 16.5 ms |
+| `ntdll.dll` (PE64) | 2.46 MB | All 1,924 exports (`entry`) | 3.6 ms | 1.6 ms |
+| `ntdll.dll` (PE64) | 2.46 MB | All 1,924 exports (`minimal`) | 4.5 ms | 2.3 ms |
+| `SysWOW64\ntdll.dll` (PE32) | 1.78 MB | All 1,940 exports (`entry`) | 3.7 ms | 2.1 ms |
+| `ntoskrnl.exe` (PE64) | 12.54 MB | 100 funcs (`entry`) | 5.4 ms | 1.3 ms |
+| `ntoskrnl.exe` (PE64) | 12.54 MB | 500 funcs (`minimal`) | 7.0 ms | 2.8 ms |
+| `ntoskrnl.exe` (PE64) | 12.54 MB | 1,000 funcs (`entry`) | 6.3 ms | 2.3 ms |
+| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 1 func (`entry`, unindexed) | 9.2 ms | 8.1 ms |
+| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 100 funcs (`entry`, indexed) | 20.4 ms | 5.9 ms |
+| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 1,000 funcs (`entry`, indexed) | 26.7 ms | 12.3 ms |
+| `clang.exe` (PE64, 104k funcs) | 104.47 MB | 100 funcs (`minimal`) | 24.8 ms | 10.8 ms |
+| `clang.exe` (`serve` mode) | 104.47 MB | 100 funcs (`entry`, pre-indexed) | — | 1.5 ms |
+| `clang.exe` (`serve` mode) | 104.47 MB | 1,000 funcs (`entry`, pre-indexed) | — | 5.3 ms |
+| `clang.exe` (`serve` mode) | 104.47 MB | 100 funcs (`minimal`, pre-indexed) | — | 3.5 ms |
+| `clang.exe` (`serve` mode) | 104.47 MB | 100 xrefs (pre-indexed) | — | 2.5 ms |
 
 Signature survival across a servicing update (Windows 11 26100.9974 → 26100.10248), all exports, generated on the older build and resolved on the newer one:
 
@@ -118,7 +120,7 @@ sigmaker funcs app.exe --named-only --filter Create --limit 50
 
 ## Building
 
-Needs [Blood](https://github.com/anomalyco/blood) 0.0.25, Clang 16 or newer and the MSVC build tools with a Windows SDK.
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.26, Clang 16 or newer and the MSVC build tools with a Windows SDK.
 
 ```powershell
 ./build.ps1    # writes sigmaker.exe next to the sources
